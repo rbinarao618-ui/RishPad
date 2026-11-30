@@ -19,15 +19,17 @@ import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.lang.reflect.Method
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Privileged / Shell UHID & InputManager Daemon.
- * Launched via ADB (`adb shell CLASSPATH=... app_process /system/bin com.example.uhid.UhidKernelDaemon`),
+ * Launched via ADB (`adb shell "setsid nohup /system/bin/app_process -Djava.class.path=... /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 &"`),
  * `rish start-uhid`, `shizuku.sh start-uhid`, or `su`.
  *
  * Tier 1 (KERN_UHID): Opens Linux `/dev/uhid`, sends `UHID_CREATE2`, waits for kernel `UHID_START`,
@@ -41,6 +43,12 @@ object UhidKernelDaemon {
     const val DEVICE_NAME = "RishPad Virtual Mouse & Keyboard"
 
     private val running = AtomicBoolean(true)
+    private val clientSeq = AtomicInteger(1)
+    private val inputLock = Any()
+    private val uhidWriteLock = Any()
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
     private var uhidFd: FileDescriptor? = null
     private var uhidReaderThread: Thread? = null
     @Volatile
@@ -49,6 +57,7 @@ object UhidKernelDaemon {
     private var registeredInputDeviceId: Int = -1
     @Volatile
     private var uhidOpenError: String = ""
+    @Volatile
     private var mode: String = "DISCONNECTED"
 
     private var inputManagerInstance: Any? = null
@@ -62,10 +71,16 @@ object UhidKernelDaemon {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        // Detach from controlling terminal/PTY if not already session leader
+        runCatching { Os.setsid() }
+
         if (Looper.getMainLooper() == null) {
             @Suppress("DEPRECATION")
             Looper.prepareMainLooper()
         }
+
+        // Replace any stale local daemon listening on PORT before binding
+        requestExistingDaemonQuit()
 
         initInputManagerReflection()
 
@@ -73,22 +88,60 @@ object UhidKernelDaemon {
             mode = if (injectMethod != null) "SHIZUKU_INJECT" else "UNPRIVILEGED"
         }
 
+        val server = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 8)
+        }
+        serverSocket = server
+
         println(
             "RishPad UHID Daemon listening on 127.0.0.1:$PORT " +
                 "mode=$mode uid=${Os.getuid()} devId=$registeredInputDeviceId err=$uhidOpenError"
         )
 
-        val server = ServerSocket(PORT, 4, InetAddress.getByName("127.0.0.1"))
         Runtime.getRuntime().addShutdownHook(Thread {
+            running.set(false)
             cleanup()
             runCatching { server.close() }
         })
 
-        while (running.get()) {
-            val client = runCatching { server.accept() }.getOrNull() ?: break
-            handleClient(client)
-        }
+        val acceptThread = Thread({
+            while (running.get()) {
+                val client = runCatching { server.accept() }.getOrNull() ?: break
+                val id = clientSeq.getAndIncrement()
+                Thread({
+                    runCatching { handleClient(client) }
+                }, "uhid-client-$id").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+            shutdownMainLoop()
+        }, "uhid-socket-server")
+        acceptThread.isDaemon = false
+        acceptThread.start()
+
+        // Pump main Looper so InputManagerGlobal / Binder callbacks never stall
+        runCatching { Looper.loop() }
         cleanup()
+    }
+
+    private fun requestExistingDaemonQuit() {
+        runCatching {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("127.0.0.1", PORT), 200)
+                sock.soTimeout = 250
+                val w = PrintWriter(sock.getOutputStream(), true)
+                w.println("QUIT")
+                Thread.sleep(150)
+            }
+        }
+    }
+
+    private fun shutdownMainLoop() {
+        running.set(false)
+        runCatching { serverSocket?.close() }
+        runCatching { Looper.getMainLooper()?.quitSafely() }
     }
 
     private fun tryOpenKernelUhid(): Boolean {
@@ -221,8 +274,10 @@ object UhidKernelDaemon {
                     line.startsWith("CURSOR:") -> {
                         val parts = line.removePrefix("CURSOR:").split(",")
                         if (parts.size == 2) {
-                            cursorX = parts[0].toFloatOrNull() ?: cursorX
-                            cursorY = parts[1].toFloatOrNull() ?: cursorY
+                            synchronized(inputLock) {
+                                cursorX = parts[0].toFloatOrNull() ?: cursorX
+                                cursorY = parts[1].toFloatOrNull() ?: cursorY
+                            }
                         }
                     }
                     line.startsWith("UHID:") -> {
@@ -236,8 +291,8 @@ object UhidKernelDaemon {
                         writer.println("OK:DESTROY")
                     }
                     line == "QUIT" -> {
-                        running.set(false)
                         writer.println("BYE")
+                        shutdownMainLoop()
                         break
                     }
                 }
@@ -258,14 +313,18 @@ object UhidKernelDaemon {
                 }
             }
             val padded = UhidProtocol.padToKernelStruct(compactFrame)
-            runCatching { Os.write(fd, padded, 0, padded.size) }
-                .onFailure { System.err.println("/dev/uhid write failed: ${it.message}") }
+            synchronized(uhidWriteLock) {
+                runCatching { Os.write(fd, padded, 0, padded.size) }
+                    .onFailure { System.err.println("/dev/uhid write failed: ${it.message}") }
+            }
             return
         }
 
         if (mode == "SHIZUKU_INJECT") {
             UhidProtocol.decodeMouseInput2Event(compactFrame)?.let { mouse ->
-                injectMouseReport(mouse)
+                synchronized(inputLock) {
+                    injectMouseReport(mouse)
+                }
                 return
             }
             UhidProtocol.decodeKeyboardInput2Event(compactFrame)?.let { kbd ->

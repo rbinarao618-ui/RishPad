@@ -28,10 +28,27 @@ cmd_start_uhid() {
     echo "[shizuku.sh] Could not resolve APK path for $RISHPAD_PKG"
     exit 1
   fi
+  LOG_FILE="/data/local/tmp/rishpad_uhid.log"
+  if ! ( : >> "$LOG_FILE" ) 2>/dev/null; then
+    LOG_FILE="${TMPDIR:-/dev}/rishpad_uhid.log"
+    [ "$LOG_FILE" = "/dev/rishpad_uhid.log" ] && LOG_FILE="/dev/null"
+  fi
   echo "[shizuku.sh] Starting $DAEMON_CLASS from $APK_PATH (uid=$(id -u))..."
-  CLASSPATH="$APK_PATH" /system/bin/app_process /system/bin --nice-name=rishpad_uhid "$DAEMON_CLASS" >/dev/null 2>&1 &
+  trap '' HUP
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup /system/bin/app_process -Djava.class.path="$APK_PATH" /system/bin --nice-name=rishpad_uhid "$DAEMON_CLASS" </dev/null >"$LOG_FILE" 2>&1 &
+  else
+    nohup /system/bin/app_process -Djava.class.path="$APK_PATH" /system/bin --nice-name=rishpad_uhid "$DAEMON_CLASS" </dev/null >"$LOG_FILE" 2>&1 &
+  fi
+  DAEMON_PID=$!
   sleep 1
-  echo "[shizuku.sh] Daemon launched on 127.0.0.1:47891"
+  if kill -0 "$DAEMON_PID" 2>/dev/null; then
+    echo "[shizuku.sh] Daemon active (pid=$DAEMON_PID) on 127.0.0.1:47891"
+  else
+    echo "[shizuku.sh] Daemon exited/killed (uid=$(id -u)). Note: starting app_process requires ADB (UID 2000), rish, or root."
+    [ -r "$LOG_FILE" ] && cat "$LOG_FILE" 2>/dev/null || true
+    exit 1
+  fi
 }
 
 cmd_stop_uhid() {
@@ -90,8 +107,8 @@ cmd_uhid() {
 
 cmd_starter() {
   APK_PATH="$(pm path "$RISHPAD_PKG" 2>/dev/null | head -n 1 | sed 's/^package://')"
-  echo "# Launch via ADB or rish to bind /dev/uhid & InputManager:"
-  echo "adb shell CLASSPATH=${APK_PATH:-/data/app/.../base.apk} app_process /system/bin $DAEMON_CLASS"
+  echo "# Launch detached via ADB or rish to bind /dev/uhid & InputManager:"
+  echo "adb shell \"setsid nohup /system/bin/app_process -Djava.class.path=${APK_PATH:-/data/app/.../base.apk} /system/bin --nice-name=rishpad_uhid $DAEMON_CLASS </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 &\""
   echo "# Or via Shizuku starter:"
   echo "adb shell sh /storage/emulated/0/Android/data/$SHIZUKU_PKG/files/start.sh"
 }

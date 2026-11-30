@@ -199,4 +199,22 @@ class UhidAndScriptsTest {
         assertTrue(WirelessDebuggingManager.isSupported(context))
         assertNotNull(AdbKeyManager(context).createTls13SslContext())
     }
+
+    @Test
+    fun `adb start command and shizuku sh use detached setsid nohup launch`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = com.example.ui.MainViewModel(app)
+        val adbCmd = vm.getAdbStartCommand()
+        assertTrue(adbCmd.contains("setsid"))
+        assertTrue(adbCmd.contains("nohup"))
+        assertTrue(adbCmd.contains("-Djava.class.path="))
+        assertTrue(adbCmd.contains("--nice-name=rishpad_uhid"))
+        assertTrue(adbCmd.contains("</dev/null"))
+
+        val manager = ShizukuAssetManager(app)
+        val status = manager.ensureProvisionedAndInspect()
+        val shizukuSh = status.scripts.first { it.script == BuiltInScript.SHIZUKU_SH }.content
+        assertTrue(shizukuSh.contains("setsid nohup"))
+        assertTrue(shizukuSh.contains("kill -0"))
+    }
 }

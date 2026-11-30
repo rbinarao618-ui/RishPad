@@ -136,20 +136,69 @@ class AdbWirelessClient(private val context: Context) {
 
             val localId = 1
             val shellCmd =
-                "shell:(CLASSPATH=$apkPath nohup /system/bin/app_process /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/dev/null 2>&1 &); sleep 0.3\u0000"
+                "shell:trap '' HUP; " +
+                    "if command -v setsid >/dev/null 2>&1; then " +
+                    "setsid nohup /system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 & " +
+                    "else " +
+                    "nohup /system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 & " +
+                    "fi; sleep 1\u0000"
             writeAdbMessage(activeOut, CMD_OPEN, localId, 0, shellCmd.toByteArray(Charsets.UTF_8))
 
             val resp = readAdbMessage(activeIn)
             if (resp.command != CMD_OKAY && resp.command != CMD_WRTE) {
                 return AdbOpResult.Failure("Daemon launch rejected (cmd=0x%08X)".format(resp.command))
             }
+            val remoteId = resp.arg0
+            val shellOut = StringBuilder()
+            if (resp.command == CMD_WRTE && resp.payload.isNotEmpty()) {
+                shellOut.append(String(resp.payload, Charsets.UTF_8))
+                writeAdbMessage(activeOut, CMD_OKAY, localId, remoteId, ByteArray(0))
+            }
 
-            runCatching { Thread.sleep(350) }
+            // Drain shell channel cleanly until CMD_CLSE so adbd does not kill background child mid-init
+            closeSocket.soTimeout = 3500
+            while (true) {
+                val msg = runCatching { readAdbMessage(activeIn) }.getOrNull() ?: break
+                when (msg.command) {
+                    CMD_WRTE -> {
+                        if (msg.payload.isNotEmpty()) {
+                            shellOut.append(String(msg.payload, Charsets.UTF_8))
+                        }
+                        writeAdbMessage(activeOut, CMD_OKAY, localId, msg.arg0, ByteArray(0))
+                    }
+                    CMD_CLSE -> {
+                        writeAdbMessage(activeOut, CMD_CLSE, localId, msg.arg0, ByteArray(0))
+                        break
+                    }
+                }
+            }
             runCatching { closeSocket.close() }
-            AdbOpResult.Success("Launched UhidKernelDaemon via Wireless Debugging ($connectedHost:$port)")
+
+            // Verify UhidKernelDaemon actually stayed alive on 127.0.0.1:47891
+            if (waitForDaemonReady(timeoutMs = 1800)) {
+                AdbOpResult.Success("UhidKernelDaemon active via Wireless Debugging ($connectedHost:$port)")
+            } else {
+                val detail = shellOut.toString().trim().ifEmpty { "process killed or exited before binding port 47891" }
+                AdbOpResult.Failure("Daemon did not stay running: $detail")
+            }
         } catch (t: Throwable) {
             AdbOpResult.Failure("Wireless ADB connect failed: ${t.message ?: t.javaClass.simpleName}")
         }
+    }
+
+    private fun waitForDaemonReady(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val alive = runCatching {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress("127.0.0.1", com.example.uhid.UhidKernelDaemon.PORT), 250)
+                    true
+                }
+            }.getOrDefault(false)
+            if (alive) return true
+            runCatching { Thread.sleep(200) }
+        }
+        return false
     }
 
     private fun connectWithFallbackHosts(primaryHost: String, port: Int, timeoutMs: Int): Pair<String, Socket> {
@@ -308,6 +357,7 @@ class AdbWirelessClient(private val context: Context) {
         private const val CMD_OPEN = 0x4E45504F // "OPEN"
         private const val CMD_OKAY = 0x59414B4F // "OKAY"
         private const val CMD_WRTE = 0x45545257 // "WRTE"
+        private const val CMD_CLSE = 0x45534C43 // "CLSE"
 
         private const val A_VERSION = 0x01000001
         private const val A_STLS_VERSION = 0x01000000

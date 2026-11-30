@@ -96,45 +96,51 @@ object UhidDaemonClient {
 
         val apkPath = context.applicationInfo.sourceDir
         val binDir = File(context.filesDir, "bin")
-        val shizukuSh = File(binDir, "shizuku.sh")
         val rish = File(binDir, "rish")
+        val launchExpr =
+            "trap '' HUP; " +
+                "if command -v setsid >/dev/null 2>&1; then " +
+                "setsid nohup /system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 & " +
+                "else " +
+                "nohup /system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 & " +
+                "fi"
 
         // Try `su` first if rooted (UID 0 can open /dev/uhid directly for native default cursor!)
         val hasSu = listOf("/system/xbin/su", "/system/bin/su", "/sbin/su").any { File(it).exists() }
         if (hasSu) {
-            val suCmd = "CLASSPATH=$apkPath /system/bin/app_process /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon >/dev/null 2>&1 &"
             runCatching {
-                val p = ProcessBuilder("su", "-c", suCmd).start()
+                val p = ProcessBuilder("su", "-c", launchExpr).start()
                 p.waitFor()
             }
-            Thread.sleep(500)
-            val infoAfterSu = probeBlocking()
-            if (infoAfterSu.mode != null) {
-                return@withContext true to formatSuccessMsg(infoAfterSu)
+            repeat(4) {
+                Thread.sleep(300)
+                val infoAfterSu = probeBlocking()
+                if (infoAfterSu.mode != null) {
+                    return@withContext true to formatSuccessMsg(infoAfterSu)
+                }
             }
         }
 
         // Try `rish` if rish_shizuku.dex is deployed alongside rish
         if (File(binDir, "rish_shizuku.dex").exists() && rish.exists()) {
-            val rishCmd = "sh \"${rish.absolutePath}\" -c \"CLASSPATH=$apkPath /system/bin/app_process /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon >/dev/null 2>&1 &\""
+            val rishCmd = "sh \"${rish.absolutePath}\" -c \"$launchExpr\""
             runCatching {
                 val pb = ProcessBuilder("/system/bin/sh", "-c", rishCmd)
                 pb.environment()["RISH_APPLICATION_ID"] = context.packageName
                 pb.start().waitFor()
             }
-            Thread.sleep(500)
-            val infoAfterRish = probeBlocking()
-            if (infoAfterRish.mode != null) {
-                return@withContext true to formatSuccessMsg(infoAfterRish)
+            repeat(4) {
+                Thread.sleep(300)
+                val infoAfterRish = probeBlocking()
+                if (infoAfterRish.mode != null) {
+                    return@withContext true to formatSuccessMsg(infoAfterRish)
+                }
             }
         }
 
-        val cmdHint = if (shizukuSh.exists()) {
-            "adb shell sh ${shizukuSh.absolutePath} start-uhid"
-        } else {
-            "adb shell CLASSPATH=$apkPath app_process /system/bin com.example.uhid.UhidKernelDaemon"
-        }
-        false to "Run via ADB or rish: $cmdHint"
+        val adbHint =
+            "adb shell \"setsid nohup /system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 &\""
+        false to "Run via ADB or rish: $adbHint"
     }
 
     private fun formatSuccessMsg(info: DaemonProbeInfo): String {
