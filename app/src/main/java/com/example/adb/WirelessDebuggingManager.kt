@@ -496,7 +496,8 @@ object WirelessDebuggingManager {
 
         val localIps = getLocalDeviceAddresses()
         val matchingLocalV4 = addrs.firstOrNull { addr ->
-            addr is Inet4Address && (addr.isLoopbackAddress || addr.hostAddress in localIps)
+            val hostIp = addr.hostAddress
+            addr is Inet4Address && (addr.isLoopbackAddress || (hostIp != null && hostIp in localIps))
         }
         val anyV4 = addrs.firstOrNull { it is Inet4Address }
         return (matchingLocalV4 ?: anyV4 ?: addrs.first()).hostAddress
