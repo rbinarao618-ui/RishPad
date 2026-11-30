@@ -609,23 +609,13 @@ object UhidBusEngine {
 
     private fun applyKeyToTypedBuffer(usageCode: Int, modifierMask: Int, explicitChar: Char? = null) {
         _state.update { curr ->
+            val mappedChar = explicitChar ?: HidKeyCodes.displayCharFor(usageCode, modifierMask)
             val updated = when {
                 usageCode == HidKeyCodes.KEY_BACKSPACE -> curr.typedBuffer.dropLast(1)
                 usageCode == HidKeyCodes.KEY_ENTER -> (curr.typedBuffer + "\n").takeLast(140)
                 usageCode == HidKeyCodes.KEY_SPACE -> (curr.typedBuffer + " ").takeLast(140)
                 usageCode == HidKeyCodes.KEY_TAB -> (curr.typedBuffer + "  ").takeLast(140)
-                explicitChar != null -> (curr.typedBuffer + explicitChar).takeLast(140)
-                usageCode in HidKeyCodes.KEY_A..HidKeyCodes.KEY_Z -> {
-                    val base = ('a' + (usageCode - HidKeyCodes.KEY_A))
-                    val shifted = (modifierMask and (HidKeyCodes.MOD_LEFT_SHIFT or HidKeyCodes.MOD_RIGHT_SHIFT)) != 0
-                    val ch = if (shifted) base.uppercaseChar() else base
-                    (curr.typedBuffer + ch).takeLast(140)
-                }
-                usageCode in HidKeyCodes.KEY_1..HidKeyCodes.KEY_9 -> {
-                    val ch = ('1' + (usageCode - HidKeyCodes.KEY_1))
-                    (curr.typedBuffer + ch).takeLast(140)
-                }
-                usageCode == HidKeyCodes.KEY_0 -> (curr.typedBuffer + '0').takeLast(140)
+                mappedChar != null -> (curr.typedBuffer + mappedChar).takeLast(140)
                 else -> (curr.typedBuffer + "[${HidKeyCodes.usageName(usageCode)}]").takeLast(140)
             }
             curr.copy(typedBuffer = updated)

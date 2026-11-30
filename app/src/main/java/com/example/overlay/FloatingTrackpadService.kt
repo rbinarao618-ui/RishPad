@@ -8,12 +8,14 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,11 +28,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DragIndicator
@@ -44,7 +50,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -72,28 +80,73 @@ import com.example.ui.theme.EmeraldSignal
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianOutline
-import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.RishPadTheme
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 class FloatingTrackpadService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var cursorView: ComposeView? = null
     private var trackpadView: ComposeView? = null
+    private var keyboardView: ComposeView? = null
     private var cursorLifecycleOwner: OverlayLifecycleOwner? = null
     private var trackpadLifecycleOwner: OverlayLifecycleOwner? = null
+    private var keyboardLifecycleOwner: OverlayLifecycleOwner? = null
     private var trackpadParams: WindowManager.LayoutParams? = null
+    private var keyboardParams: WindowManager.LayoutParams? = null
     private var minimized by mutableStateOf(false)
+    private var screenWidthPx by mutableFloatStateOf(1080f)
+    private var screenHeightPx by mutableFloatStateOf(1920f)
+    private var screenWidthDp by mutableFloatStateOf(360f)
+    private var screenHeightDp by mutableFloatStateOf(780f)
+    private var isLandscape by mutableStateOf(false)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        updateDisplayMetrics()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateDisplayMetrics()
+        trackpadParams?.let { params ->
+            params.x = params.x.coerceIn(0, (screenWidthPx * 0.72f).roundToInt())
+            params.y = params.y.coerceIn(0, (screenHeightPx * 0.72f).roundToInt())
+            trackpadView?.let { view ->
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+        }
+        keyboardParams?.let { params ->
+            keyboardView?.let { view ->
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+        }
+    }
+
+    private fun updateDisplayMetrics() {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val (wPx, hPx) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width().toFloat() to bounds.height().toFloat()
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels.toFloat() to metrics.heightPixels.toFloat()
+        }
+        screenWidthPx = wPx.coerceAtLeast(360f)
+        screenHeightPx = hPx.coerceAtLeast(360f)
+        screenWidthDp = screenWidthPx / density
+        screenHeightDp = screenHeightPx / density
+        isLandscape = screenWidthPx > screenHeightPx
+        UhidBusEngine.updateGuiderBounds(screenWidthPx, screenHeightPx)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -110,7 +163,7 @@ class FloatingTrackpadService : Service() {
 
         startForegroundCompat()
 
-        if (cursorView == null && trackpadView == null) {
+        if (cursorView == null && trackpadView == null && keyboardView == null) {
             attachOverlays()
         }
         UhidBusEngine.setOverlayRunning(true)
@@ -168,12 +221,7 @@ class FloatingTrackpadService : Service() {
     }
 
     private fun attachOverlays() {
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(metrics)
-        val screenW = metrics.widthPixels.toFloat().coerceAtLeast(360f)
-        val screenH = metrics.heightPixels.toFloat().coerceAtLeast(640f)
-        UhidBusEngine.updateGuiderBounds(screenW, screenH)
+        updateDisplayMetrics()
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -210,8 +258,8 @@ class FloatingTrackpadService : Service() {
                     if (!nativeOsCursorActive) {
                         Box(modifier = Modifier.fillMaxSize()) {
                             VirtualMouseCursor(
-                                xPx = state.cursorNormX * screenW,
-                                yPx = state.cursorNormY * screenH,
+                                xPx = state.cursorNormX * screenWidthPx,
+                                yPx = state.cursorNormY * screenHeightPx,
                                 activeButtonsMask = state.activeButtonsMask,
                                 clickPulseId = state.lastClickPulseId,
                                 clickLabel = state.lastClickLabel,
@@ -225,7 +273,7 @@ class FloatingTrackpadService : Service() {
         }
         windowManager.addView(cursorView, cursorParams)
 
-        // 2. Draggable Floating Trackpad + Keyboard Button Overlay
+        // 2. Draggable Floating Trackpad + Mouse Buttons + Keyboard Toggle Overlay
         val tParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -235,8 +283,8 @@ class FloatingTrackpadService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (metrics.widthPixels * 0.06f).roundToInt()
-            y = (metrics.heightPixels * 0.48f).roundToInt()
+            x = (screenWidthPx * 0.05f).roundToInt()
+            y = (screenHeightPx * if (isLandscape) 0.08f else 0.24f).roundToInt()
         }
         trackpadParams = tParams
 
@@ -251,10 +299,13 @@ class FloatingTrackpadService : Service() {
                 RishPadTheme {
                     FloatingTrackpadCard(
                         minimized = minimized,
+                        isLandscape = isLandscape,
+                        screenWidthDp = screenWidthDp,
+                        screenHeightDp = screenHeightDp,
                         onToggleMinimize = { minimized = !minimized },
                         onDragWindow = { dx, dy ->
-                            tParams.x += dx.roundToInt()
-                            tParams.y += dy.roundToInt()
+                            tParams.x = (tParams.x + dx.roundToInt()).coerceIn(0, (screenWidthPx * 0.85f).roundToInt())
+                            tParams.y = (tParams.y + dy.roundToInt()).coerceIn(0, (screenHeightPx * 0.85f).roundToInt())
                             runCatching { windowManager.updateViewLayout(trackpadView, tParams) }
                         },
                         onClose = { stopSelf() }
@@ -263,17 +314,87 @@ class FloatingTrackpadService : Service() {
             }
         }
         windowManager.addView(trackpadView, tParams)
+
+        // 3. Dedicated Mobile Gboard-style Bottom-Docked Full-Width Keyboard Overlay
+        val kParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = 0
+        }
+        keyboardParams = kParams
+
+        val kOwner = OverlayLifecycleOwner().apply { performAttach() }
+        keyboardLifecycleOwner = kOwner
+        keyboardView = ComposeView(this).apply {
+            visibility = View.GONE
+            setViewTreeLifecycleOwner(kOwner)
+            setViewTreeSavedStateRegistryOwner(kOwner)
+            setViewTreeViewModelStoreOwner(kOwner)
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                RishPadTheme {
+                    val state by UhidBusEngine.state.collectAsStateWithLifecycle()
+                    val shouldShowKeyboard = state.virtualKeyboardOpen && !minimized
+
+                    LaunchedEffect(shouldShowKeyboard) {
+                        val kbView = keyboardView ?: return@LaunchedEffect
+                        if (shouldShowKeyboard) {
+                            kParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            kbView.visibility = View.VISIBLE
+                            runCatching { windowManager.updateViewLayout(kbView, kParams) }
+                        } else {
+                            kParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            runCatching { windowManager.updateViewLayout(kbView, kParams) }
+                            delay(190)
+                            if (!UhidBusEngine.state.value.virtualKeyboardOpen || minimized) {
+                                kbView.visibility = View.GONE
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.BottomCenter
+                    ) {
+                        VirtualKeyboardDeck(
+                            visible = shouldShowKeyboard,
+                            activeModifiersMask = state.activeModifiersMask,
+                            compact = isLandscape,
+                            dockedBottom = true,
+                            showQuickTextInput = false,
+                            onDismissKeyboard = { UhidBusEngine.setVirtualKeyboardOpen(false) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 920.dp)
+                        )
+                    }
+                }
+            }
+        }
+        windowManager.addView(keyboardView, kParams)
     }
 
     private fun detachOverlays() {
         cursorView?.let { runCatching { windowManager.removeView(it) } }
         trackpadView?.let { runCatching { windowManager.removeView(it) } }
+        keyboardView?.let { runCatching { windowManager.removeView(it) } }
         cursorLifecycleOwner?.performDetach()
         trackpadLifecycleOwner?.performDetach()
+        keyboardLifecycleOwner?.performDetach()
         cursorView = null
         trackpadView = null
+        keyboardView = null
         cursorLifecycleOwner = null
         trackpadLifecycleOwner = null
+        keyboardLifecycleOwner = null
     }
 
     companion object {
@@ -299,6 +420,9 @@ class FloatingTrackpadService : Service() {
 @Composable
 private fun FloatingTrackpadCard(
     minimized: Boolean,
+    isLandscape: Boolean,
+    screenWidthDp: Float,
+    screenHeightDp: Float,
     onToggleMinimize: () -> Unit,
     onDragWindow: (Float, Float) -> Unit,
     onClose: () -> Unit
@@ -356,16 +480,26 @@ private fun FloatingTrackpadCard(
         return
     }
 
+    val cardWidthDp = if (isLandscape) {
+        (screenWidthDp * 0.48f).coerceIn(310f, 420f)
+    } else {
+        (screenWidthDp * 0.88f).coerceIn(290f, 360f)
+    }
+    val maxCardHeightDp = (screenHeightDp * 0.62f).coerceAtLeast(190f)
+
     Surface(
         modifier = Modifier
-            .width(324.dp)
+            .width(cardWidthDp.dp)
+            .heightIn(max = maxCardHeightDp.dp)
             .border(1.dp, ObsidianOutline, RoundedCornerShape(20.dp)),
         color = ObsidianBg.copy(alpha = 0.95f),
         shape = RoundedCornerShape(20.dp),
         shadowElevation = 16.dp
     ) {
         Column(
-            modifier = Modifier.padding(10.dp),
+            modifier = Modifier
+                .padding(10.dp)
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             // Draggable Title Grip
@@ -432,6 +566,11 @@ private fun FloatingTrackpadCard(
                 lastDy = state.lastMouseDy,
                 lastReportHex = state.lastReportHex,
                 compact = true,
+                heightDp = if (isLandscape) {
+                    (screenHeightDp * 0.34f).coerceIn(104f, 150f).dp
+                } else {
+                    142.dp
+                },
                 testTagName = "floating_overlay_trackpad"
             )
 
@@ -440,13 +579,6 @@ private fun FloatingTrackpadCard(
                 keyboardOpen = state.virtualKeyboardOpen,
                 onToggleKeyboard = { UhidBusEngine.toggleVirtualKeyboard() },
                 compact = true
-            )
-
-            VirtualKeyboardDeck(
-                visible = state.virtualKeyboardOpen,
-                activeModifiersMask = state.activeModifiersMask,
-                compact = true,
-                showQuickTextInput = false
             )
         }
     }

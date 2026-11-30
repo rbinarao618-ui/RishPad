@@ -216,4 +216,24 @@ class UhidAndScriptsTest {
         val shizukuSh = status.scripts.first { it.script == BuiltInScript.SHIZUKU_SH }.content
         assertTrue(shizukuSh.contains("--daemon"))
     }
+
+    @Test
+    fun `hid keycodes display char and typed buffer handle gboard symbols and shift`() {
+        assertEquals('a', HidKeyCodes.displayCharFor(HidKeyCodes.KEY_A, 0))
+        assertEquals('A', HidKeyCodes.displayCharFor(HidKeyCodes.KEY_A, HidKeyCodes.MOD_LEFT_SHIFT))
+        assertEquals('1', HidKeyCodes.displayCharFor(HidKeyCodes.KEY_1, 0))
+        assertEquals('!', HidKeyCodes.displayCharFor(HidKeyCodes.KEY_1, HidKeyCodes.MOD_LEFT_SHIFT))
+        assertEquals('@', HidKeyCodes.displayCharFor(HidKeyCodes.KEY_2, HidKeyCodes.MOD_LEFT_SHIFT))
+        assertEquals('?', HidKeyCodes.displayCharFor(HidKeyCodes.KEY_SLASH, HidKeyCodes.MOD_LEFT_SHIFT))
+        assertEquals(',', HidKeyCodes.displayCharFor(HidKeyCodes.KEY_COMMA, 0))
+        assertEquals('.', HidKeyCodes.displayCharFor(HidKeyCodes.KEY_DOT, 0))
+
+        UhidBusEngine.clearTypedBuffer()
+        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_H, extraModifierMask = HidKeyCodes.MOD_LEFT_SHIFT)
+        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_I)
+        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_COMMA)
+        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_1, extraModifierMask = HidKeyCodes.MOD_LEFT_SHIFT)
+        assertEquals("Hi,!", UhidBusEngine.state.value.typedBuffer)
+        UhidBusEngine.clearTypedBuffer()
+    }
 }

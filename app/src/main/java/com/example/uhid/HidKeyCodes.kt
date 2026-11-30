@@ -237,4 +237,36 @@ object HidKeyCodes {
         if (mask and (MOD_LEFT_META or MOD_RIGHT_META) != 0) parts += "META"
         return parts.joinToString("+")
     }
+
+    fun displayCharFor(usageCode: Int, modifierMask: Int): Char? {
+        val shifted = (modifierMask and (MOD_LEFT_SHIFT or MOD_RIGHT_SHIFT)) != 0
+        return when (usageCode) {
+            in KEY_A..KEY_Z -> {
+                val base = 'a' + (usageCode - KEY_A)
+                if (shifted) base.uppercaseChar() else base
+            }
+            KEY_1 -> if (shifted) '!' else '1'
+            KEY_2 -> if (shifted) '@' else '2'
+            KEY_3 -> if (shifted) '#' else '3'
+            KEY_4 -> if (shifted) '$' else '4'
+            KEY_5 -> if (shifted) '%' else '5'
+            KEY_6 -> if (shifted) '^' else '6'
+            KEY_7 -> if (shifted) '&' else '7'
+            KEY_8 -> if (shifted) '*' else '8'
+            KEY_9 -> if (shifted) '(' else '9'
+            KEY_0 -> if (shifted) ')' else '0'
+            KEY_MINUS -> if (shifted) '_' else '-'
+            KEY_EQUAL -> if (shifted) '+' else '='
+            KEY_LEFT_BRACE -> if (shifted) '{' else '['
+            KEY_RIGHT_BRACE -> if (shifted) '}' else ']'
+            KEY_BACKSLASH -> if (shifted) '|' else '\\'
+            KEY_SEMICOLON -> if (shifted) ':' else ';'
+            KEY_APOSTROPHE -> if (shifted) '"' else '\''
+            KEY_GRAVE -> if (shifted) '~' else '`'
+            KEY_COMMA -> if (shifted) '<' else ','
+            KEY_DOT -> if (shifted) '>' else '.'
+            KEY_SLASH -> if (shifted) '?' else '/'
+            else -> null
+        }
+    }
 }

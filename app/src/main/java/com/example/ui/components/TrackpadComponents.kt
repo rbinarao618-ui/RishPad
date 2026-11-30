@@ -16,6 +16,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.KeyboardCapslock
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.ButtonDefaults
@@ -52,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +77,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -105,6 +110,7 @@ fun VirtualTrackpadSurface(
     lastDy: Int,
     lastReportHex: String,
     compact: Boolean = false,
+    heightDp: Dp? = null,
     modifier: Modifier = Modifier,
     testTagName: String = "virtual_trackpad_surface"
 ) {
@@ -112,11 +118,12 @@ fun VirtualTrackpadSurface(
     var activePointerPos by remember { mutableStateOf<Offset?>(null) }
     val trailPoints = remember { mutableStateListOf<Offset>() }
     var lastTapTimeMs by remember { mutableStateOf(0L) }
+    val resolvedHeight = heightDp ?: if (compact) 146.dp else 210.dp
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(if (compact) 156.dp else 210.dp)
+            .height(resolvedHeight)
             .clip(RoundedCornerShape(16.dp))
             .background(
                 Brush.radialGradient(
@@ -426,45 +433,132 @@ private fun MouseActionKey(
     }
 }
 
+private data class GboardKeySpec(
+    val label: String,
+    val usageCode: Int,
+    val extraMod: Int = 0
+)
+
 /**
- * Compact Virtual UHID Keyboard Deck toggled by the Keyboard Button.
- * Dispatches real USB HID Usage 0x07 reports via UhidBusEngine.
+ * Mobile Gboard-aligned Virtual UHID Keyboard Deck.
+ * Renders an edge-to-edge bottom-docked keyboard matching Mobile Gboard key placement
+ * (toolbar strip + number row + staggered QWERTY + Shift/Backspace + ?123/,/space/./Enter)
+ * in both Portrait and Landscape orientations.
  */
 @Composable
 fun VirtualKeyboardDeck(
     visible: Boolean,
     activeModifiersMask: Int,
     compact: Boolean = false,
+    dockedBottom: Boolean = true,
     showQuickTextInput: Boolean = true,
+    onDismissKeyboard: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var quickInput by remember { mutableStateOf("") }
+    var showQuickTextField by remember { mutableStateOf(false) }
+    // 0 = ABC QWERTY, 1 = ?123 primary symbols, 2 = =\< secondary symbols
+    var keyboardLayer by remember { mutableIntStateOf(0) }
 
     AnimatedVisibility(
         visible = visible,
-        enter = expandVertically(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
-        exit = shrinkVertically(animationSpec = tween(180)) + fadeOut(),
-        modifier = modifier
+        enter = expandVertically(
+            expandFrom = Alignment.Bottom,
+            animationSpec = spring(stiffness = Spring.StiffnessMediumLow)
+        ) + fadeIn(),
+        exit = shrinkVertically(
+            shrinkTowards = Alignment.Bottom,
+            animationSpec = tween(180)
+        ) + fadeOut(),
+        modifier = modifier.fillMaxWidth()
     ) {
+        val deckShape = if (dockedBottom) {
+            RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
+        } else {
+            RoundedCornerShape(14.dp)
+        }
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 8.dp)
-                .border(1.dp, ObsidianOutline, RoundedCornerShape(14.dp)),
-            color = ObsidianSurfaceElevated,
-            shape = RoundedCornerShape(14.dp)
+                .border(
+                    width = 1.dp,
+                    color = ObsidianOutline,
+                    shape = deckShape
+                ),
+            color = ObsidianSurface,
+            shape = deckShape
         ) {
             Column(
-                modifier = Modifier.padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        horizontal = if (dockedBottom) 5.dp else 6.dp,
+                        vertical = if (compact) 5.dp else 7.dp
+                    ),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
             ) {
-                if (showQuickTextInput) {
+                // Gboard-style top toolbar strip (modifiers, arrows, optional text sender, hide button)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (showQuickTextInput) {
+                            HidToolbarPill(
+                                label = "TXT",
+                                active = showQuickTextField
+                            ) { showQuickTextField = !showQuickTextField }
+                        }
+                        HidToolbarPill("ESC") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_ESC) }
+                        HidToolbarPill("TAB") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_TAB) }
+                        HidToolbarPill(
+                            label = "CTRL",
+                            active = (activeModifiersMask and HidKeyCodes.MOD_LEFT_CTRL) != 0
+                        ) { UhidBusEngine.toggleModifier(HidKeyCodes.MOD_LEFT_CTRL) }
+                        HidToolbarPill(
+                            label = "ALT",
+                            active = (activeModifiersMask and HidKeyCodes.MOD_LEFT_ALT) != 0
+                        ) { UhidBusEngine.toggleModifier(HidKeyCodes.MOD_LEFT_ALT) }
+                        HidToolbarIconPill(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Left arrow") {
+                            UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_LEFT)
+                        }
+                        HidToolbarIconPill(Icons.Rounded.KeyboardArrowUp, "Up arrow") {
+                            UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_UP)
+                        }
+                        HidToolbarIconPill(Icons.Rounded.KeyboardArrowDown, "Down arrow") {
+                            UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_DOWN)
+                        }
+                        HidToolbarIconPill(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Right arrow") {
+                            UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_RIGHT)
+                        }
+                        HidToolbarPill("HOME") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_HOME) }
+                        HidToolbarPill("END") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_END) }
+                        HidToolbarPill("DEL") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_DELETE) }
+                    }
+
+                    if (onDismissKeyboard != null) {
+                        HidToolbarIconPill(
+                            icon = Icons.Rounded.KeyboardHide,
+                            desc = "Hide keyboard",
+                            onClick = onDismissKeyboard
+                        )
+                    }
+                }
+
+                if (showQuickTextInput && showQuickTextField) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(ObsidianBg, RoundedCornerShape(10.dp))
                             .border(1.dp, ObsidianOutline, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         BasicTextField(
@@ -489,7 +583,7 @@ fun VirtualKeyboardDeck(
                         )
                         Surface(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(32.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable {
                                     if (quickInput.isNotEmpty()) {
@@ -512,128 +606,348 @@ fun VirtualKeyboardDeck(
                     }
                 }
 
-                // Modifier & Navigation Row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    HidDeckKey("ESC", Modifier.weight(1f), compact) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_ESC)
-                    }
-                    HidDeckKey("TAB", Modifier.weight(1f), compact) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_TAB)
-                    }
-                    HidDeckKey(
-                        label = "CTRL",
-                        modifier = Modifier.weight(1.1f),
-                        compact = compact,
-                        highlighted = (activeModifiersMask and HidKeyCodes.MOD_LEFT_CTRL) != 0
-                    ) {
-                        UhidBusEngine.toggleModifier(HidKeyCodes.MOD_LEFT_CTRL)
-                    }
-                    HidDeckKey(
-                        label = "SHFT",
-                        modifier = Modifier.weight(1.1f),
-                        compact = compact,
-                        highlighted = (activeModifiersMask and HidKeyCodes.MOD_LEFT_SHIFT) != 0
-                    ) {
-                        UhidBusEngine.toggleModifier(HidKeyCodes.MOD_LEFT_SHIFT)
-                    }
-                    HidDeckKey(
-                        label = "ALT",
-                        modifier = Modifier.weight(1f),
-                        compact = compact,
-                        highlighted = (activeModifiersMask and HidKeyCodes.MOD_LEFT_ALT) != 0
-                    ) {
-                        UhidBusEngine.toggleModifier(HidKeyCodes.MOD_LEFT_ALT)
-                    }
-                    HidDeckIconKey(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Left arrow", Modifier.weight(0.9f), compact) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_LEFT)
-                    }
-                    HidDeckIconKey(Icons.Rounded.KeyboardArrowUp, "Up arrow", Modifier.weight(0.9f), compact) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_UP)
-                    }
-                    HidDeckIconKey(Icons.Rounded.KeyboardArrowDown, "Down arrow", Modifier.weight(0.9f), compact) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_DOWN)
-                    }
-                    HidDeckIconKey(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Right arrow", Modifier.weight(0.9f), compact) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_RIGHT)
-                    }
-                }
-
-                val row1 = listOf('q' to HidKeyCodes.KEY_Q, 'w' to HidKeyCodes.KEY_W, 'e' to HidKeyCodes.KEY_E, 'r' to HidKeyCodes.KEY_R, 't' to HidKeyCodes.KEY_T, 'y' to HidKeyCodes.KEY_Y, 'u' to HidKeyCodes.KEY_U, 'i' to HidKeyCodes.KEY_I, 'o' to HidKeyCodes.KEY_O, 'p' to HidKeyCodes.KEY_P)
-                val row2 = listOf('a' to HidKeyCodes.KEY_A, 's' to HidKeyCodes.KEY_S, 'd' to HidKeyCodes.KEY_D, 'f' to HidKeyCodes.KEY_F, 'g' to HidKeyCodes.KEY_G, 'h' to HidKeyCodes.KEY_H, 'j' to HidKeyCodes.KEY_J, 'k' to HidKeyCodes.KEY_K, 'l' to HidKeyCodes.KEY_L)
-                val row3 = listOf('z' to HidKeyCodes.KEY_Z, 'x' to HidKeyCodes.KEY_X, 'c' to HidKeyCodes.KEY_C, 'v' to HidKeyCodes.KEY_V, 'b' to HidKeyCodes.KEY_B, 'n' to HidKeyCodes.KEY_N, 'm' to HidKeyCodes.KEY_M)
-
                 val shiftActive = (activeModifiersMask and HidKeyCodes.MOD_LEFT_SHIFT) != 0
+                val keyGap = if (compact) 4.dp else 5.dp
+                val keyHeight = if (compact) 34.dp else 44.dp
+                val numRowHeight = if (compact) 30.dp else 38.dp
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    row1.forEach { (ch, code) ->
-                        val lbl = if (shiftActive) ch.uppercase() else ch.toString()
-                        HidDeckKey(lbl, Modifier.weight(1f), compact) {
-                            UhidBusEngine.sendKeyTap(code)
+                val numRow = listOf(
+                    GboardKeySpec("1", HidKeyCodes.KEY_1),
+                    GboardKeySpec("2", HidKeyCodes.KEY_2),
+                    GboardKeySpec("3", HidKeyCodes.KEY_3),
+                    GboardKeySpec("4", HidKeyCodes.KEY_4),
+                    GboardKeySpec("5", HidKeyCodes.KEY_5),
+                    GboardKeySpec("6", HidKeyCodes.KEY_6),
+                    GboardKeySpec("7", HidKeyCodes.KEY_7),
+                    GboardKeySpec("8", HidKeyCodes.KEY_8),
+                    GboardKeySpec("9", HidKeyCodes.KEY_9),
+                    GboardKeySpec("0", HidKeyCodes.KEY_0)
+                )
+
+                when (keyboardLayer) {
+                    0 -> {
+                        // Number row (matching Mobile Gboard number row)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            numRow.forEach { k ->
+                                HidDeckKey(
+                                    label = k.label,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = numRowHeight
+                                ) {
+                                    UhidBusEngine.sendKeyTap(k.usageCode)
+                                }
+                            }
+                        }
+
+                        // Row 1: Q W E R T Y U I O P
+                        val row1 = listOf(
+                            'q' to HidKeyCodes.KEY_Q, 'w' to HidKeyCodes.KEY_W, 'e' to HidKeyCodes.KEY_E,
+                            'r' to HidKeyCodes.KEY_R, 't' to HidKeyCodes.KEY_T, 'y' to HidKeyCodes.KEY_Y,
+                            'u' to HidKeyCodes.KEY_U, 'i' to HidKeyCodes.KEY_I, 'o' to HidKeyCodes.KEY_O,
+                            'p' to HidKeyCodes.KEY_P
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            row1.forEach { (ch, code) ->
+                                val lbl = if (shiftActive) ch.uppercase() else ch.toString()
+                                HidDeckKey(lbl, Modifier.weight(1f), compact, keyHeight = keyHeight) {
+                                    UhidBusEngine.sendKeyTap(code)
+                                }
+                            }
+                        }
+
+                        // Row 2: A S D F G H J K L (Mobile Gboard 0.5u staggered side insets)
+                        val row2 = listOf(
+                            'a' to HidKeyCodes.KEY_A, 's' to HidKeyCodes.KEY_S, 'd' to HidKeyCodes.KEY_D,
+                            'f' to HidKeyCodes.KEY_F, 'g' to HidKeyCodes.KEY_G, 'h' to HidKeyCodes.KEY_H,
+                            'j' to HidKeyCodes.KEY_J, 'k' to HidKeyCodes.KEY_K, 'l' to HidKeyCodes.KEY_L
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            Spacer(modifier = Modifier.weight(0.5f))
+                            row2.forEach { (ch, code) ->
+                                val lbl = if (shiftActive) ch.uppercase() else ch.toString()
+                                HidDeckKey(lbl, Modifier.weight(1f), compact, keyHeight = keyHeight) {
+                                    UhidBusEngine.sendKeyTap(code)
+                                }
+                            }
+                            Spacer(modifier = Modifier.weight(0.5f))
+                        }
+
+                        // Row 3 (Mobile Gboard): [Shift 1.5u] Z X C V B N M [Backspace 1.5u]
+                        val row3 = listOf(
+                            'z' to HidKeyCodes.KEY_Z, 'x' to HidKeyCodes.KEY_X, 'c' to HidKeyCodes.KEY_C,
+                            'v' to HidKeyCodes.KEY_V, 'b' to HidKeyCodes.KEY_B, 'n' to HidKeyCodes.KEY_N,
+                            'm' to HidKeyCodes.KEY_M
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            HidDeckIconKey(
+                                icon = Icons.Rounded.KeyboardCapslock,
+                                desc = "Shift",
+                                modifier = Modifier
+                                    .weight(1.5f)
+                                    .testTag("kbd_shift_button"),
+                                compact = compact,
+                                keyHeight = keyHeight,
+                                actionKey = true,
+                                highlighted = shiftActive
+                            ) {
+                                UhidBusEngine.toggleModifier(HidKeyCodes.MOD_LEFT_SHIFT)
+                            }
+                            row3.forEach { (ch, code) ->
+                                val lbl = if (shiftActive) ch.uppercase() else ch.toString()
+                                HidDeckKey(lbl, Modifier.weight(1f), compact, keyHeight = keyHeight) {
+                                    UhidBusEngine.sendKeyTap(code)
+                                }
+                            }
+                            HidDeckIconKey(
+                                icon = Icons.AutoMirrored.Rounded.Backspace,
+                                desc = "Backspace",
+                                modifier = Modifier
+                                    .weight(1.5f)
+                                    .testTag("kbd_backspace_button"),
+                                compact = compact,
+                                keyHeight = keyHeight,
+                                actionKey = true
+                            ) {
+                                UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_BACKSPACE)
+                            }
+                        }
+                    }
+
+                    1 -> {
+                        // ?123 Page 1 Row 1: 1 2 3 4 5 6 7 8 9 0
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            numRow.forEach { k ->
+                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = numRowHeight) {
+                                    UhidBusEngine.sendKeyTap(k.usageCode)
+                                }
+                            }
+                        }
+
+                        // ?123 Page 1 Row 2: @ # $ _ & - + ( ) /
+                        val symRow2 = listOf(
+                            GboardKeySpec("@", HidKeyCodes.KEY_2, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("#", HidKeyCodes.KEY_3, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("$", HidKeyCodes.KEY_4, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("_", HidKeyCodes.KEY_MINUS, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("&", HidKeyCodes.KEY_7, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("-", HidKeyCodes.KEY_MINUS),
+                            GboardKeySpec("+", HidKeyCodes.KEY_EQUAL, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("(", HidKeyCodes.KEY_9, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec(")", HidKeyCodes.KEY_0, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("/", HidKeyCodes.KEY_SLASH)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            symRow2.forEach { k ->
+                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = keyHeight) {
+                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
+                                }
+                            }
+                        }
+
+                        // ?123 Page 1 Row 3: [=\<] * " ' : ; ! ? [Backspace]
+                        val symRow3 = listOf(
+                            GboardKeySpec("*", HidKeyCodes.KEY_8, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("\"", HidKeyCodes.KEY_APOSTROPHE, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("'", HidKeyCodes.KEY_APOSTROPHE),
+                            GboardKeySpec(":", HidKeyCodes.KEY_SEMICOLON, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec(";", HidKeyCodes.KEY_SEMICOLON),
+                            GboardKeySpec("!", HidKeyCodes.KEY_1, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("?", HidKeyCodes.KEY_SLASH, HidKeyCodes.MOD_LEFT_SHIFT)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            HidDeckKey(
+                                label = "=\\<",
+                                modifier = Modifier.weight(1.5f),
+                                compact = compact,
+                                keyHeight = keyHeight,
+                                actionKey = true
+                            ) {
+                                keyboardLayer = 2
+                            }
+                            symRow3.forEach { k ->
+                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = keyHeight) {
+                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
+                                }
+                            }
+                            HidDeckIconKey(
+                                icon = Icons.AutoMirrored.Rounded.Backspace,
+                                desc = "Backspace",
+                                modifier = Modifier.weight(1.5f),
+                                compact = compact,
+                                keyHeight = keyHeight,
+                                actionKey = true
+                            ) {
+                                UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_BACKSPACE)
+                            }
+                        }
+                    }
+
+                    else -> {
+                        // =\< Page 2 Row 1: ~ ` | ^ = { } [ ] \
+                        val extRow1 = listOf(
+                            GboardKeySpec("~", HidKeyCodes.KEY_GRAVE, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("`", HidKeyCodes.KEY_GRAVE),
+                            GboardKeySpec("|", HidKeyCodes.KEY_BACKSLASH, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("^", HidKeyCodes.KEY_6, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("=", HidKeyCodes.KEY_EQUAL),
+                            GboardKeySpec("{", HidKeyCodes.KEY_LEFT_BRACE, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("}", HidKeyCodes.KEY_RIGHT_BRACE, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("[", HidKeyCodes.KEY_LEFT_BRACE),
+                            GboardKeySpec("]", HidKeyCodes.KEY_RIGHT_BRACE),
+                            GboardKeySpec("\\", HidKeyCodes.KEY_BACKSLASH)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            extRow1.forEach { k ->
+                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = numRowHeight) {
+                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
+                                }
+                            }
+                        }
+
+                        // =\< Page 2 Row 2: < > % + - * / ( ) _
+                        val extRow2 = listOf(
+                            GboardKeySpec("<", HidKeyCodes.KEY_COMMA, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec(">", HidKeyCodes.KEY_DOT, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("%", HidKeyCodes.KEY_5, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("+", HidKeyCodes.KEY_EQUAL, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("-", HidKeyCodes.KEY_MINUS),
+                            GboardKeySpec("*", HidKeyCodes.KEY_8, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("/", HidKeyCodes.KEY_SLASH),
+                            GboardKeySpec("(", HidKeyCodes.KEY_9, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec(")", HidKeyCodes.KEY_0, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("_", HidKeyCodes.KEY_MINUS, HidKeyCodes.MOD_LEFT_SHIFT)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            extRow2.forEach { k ->
+                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = keyHeight) {
+                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
+                                }
+                            }
+                        }
+
+                        // =\< Page 2 Row 3: [?123] ! @ # $ & : ; [Backspace]
+                        val extRow3 = listOf(
+                            GboardKeySpec("!", HidKeyCodes.KEY_1, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("@", HidKeyCodes.KEY_2, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("#", HidKeyCodes.KEY_3, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("$", HidKeyCodes.KEY_4, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec("&", HidKeyCodes.KEY_7, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec(":", HidKeyCodes.KEY_SEMICOLON, HidKeyCodes.MOD_LEFT_SHIFT),
+                            GboardKeySpec(";", HidKeyCodes.KEY_SEMICOLON)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap)
+                        ) {
+                            HidDeckKey(
+                                label = "?123",
+                                modifier = Modifier.weight(1.5f),
+                                compact = compact,
+                                keyHeight = keyHeight,
+                                actionKey = true
+                            ) {
+                                keyboardLayer = 1
+                            }
+                            extRow3.forEach { k ->
+                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = keyHeight) {
+                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
+                                }
+                            }
+                            HidDeckIconKey(
+                                icon = Icons.AutoMirrored.Rounded.Backspace,
+                                desc = "Backspace",
+                                modifier = Modifier.weight(1.5f),
+                                compact = compact,
+                                keyHeight = keyHeight,
+                                actionKey = true
+                            ) {
+                                UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_BACKSPACE)
+                            }
                         }
                     }
                 }
 
+                // Bottom Mobile Gboard Row (aligned 10u grid):
+                // [?123 / ABC 1.5u] [, 1u] [       space 5u       ] [. 1u] [Enter 1.5u]
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    horizontalArrangement = Arrangement.spacedBy(keyGap)
                 ) {
-                    Spacer(modifier = Modifier.weight(0.4f))
-                    row2.forEach { (ch, code) ->
-                        val lbl = if (shiftActive) ch.uppercase() else ch.toString()
-                        HidDeckKey(lbl, Modifier.weight(1f), compact) {
-                            UhidBusEngine.sendKeyTap(code)
-                        }
-                    }
-                    Spacer(modifier = Modifier.weight(0.4f))
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    row3.forEach { (ch, code) ->
-                        val lbl = if (shiftActive) ch.uppercase() else ch.toString()
-                        HidDeckKey(lbl, Modifier.weight(1f), compact) {
-                            UhidBusEngine.sendKeyTap(code)
-                        }
-                    }
-                    HidDeckKey("/", Modifier.weight(0.9f), compact) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_SLASH)
-                    }
-                    HidDeckKey("-", Modifier.weight(0.9f), compact) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_MINUS)
-                    }
-                    HidDeckIconKey(
-                        icon = Icons.AutoMirrored.Rounded.Backspace,
-                        desc = "Backspace",
-                        modifier = Modifier.weight(1.3f),
-                        compact = compact
+                    HidDeckKey(
+                        label = if (keyboardLayer == 0) "?123" else "ABC",
+                        modifier = Modifier
+                            .weight(1.5f)
+                            .testTag("kbd_layer_toggle_button"),
+                        compact = compact,
+                        keyHeight = keyHeight,
+                        actionKey = true
                     ) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_BACKSPACE)
+                        keyboardLayer = if (keyboardLayer == 0) 1 else 0
                     }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    HidDeckKey("SPACE", Modifier.weight(3.2f), compact) {
+                    HidDeckKey(
+                        label = ",",
+                        modifier = Modifier.weight(1.0f),
+                        compact = compact,
+                        keyHeight = keyHeight,
+                        actionKey = true
+                    ) {
+                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_COMMA, displayLabel = ",")
+                    }
+                    HidDeckKey(
+                        label = "space",
+                        modifier = Modifier
+                            .weight(5.0f)
+                            .testTag("kbd_space_button"),
+                        compact = compact,
+                        keyHeight = keyHeight
+                    ) {
                         UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_SPACE)
                     }
-                    HidDeckKey(".", Modifier.weight(0.8f), compact) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_DOT)
+                    HidDeckKey(
+                        label = ".",
+                        modifier = Modifier.weight(1.0f),
+                        compact = compact,
+                        keyHeight = keyHeight,
+                        actionKey = true
+                    ) {
+                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_DOT, displayLabel = ".")
                     }
                     HidDeckIconKey(
                         icon = Icons.AutoMirrored.Rounded.KeyboardReturn,
                         desc = "Enter",
-                        modifier = Modifier.weight(1.4f),
+                        modifier = Modifier
+                            .weight(1.5f)
+                            .testTag("kbd_enter_button"),
                         compact = compact,
+                        keyHeight = keyHeight,
                         accent = true
                     ) {
                         UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_ENTER)
@@ -645,32 +959,106 @@ fun VirtualKeyboardDeck(
 }
 
 @Composable
+private fun HidToolbarPill(
+    label: String,
+    active: Boolean = false,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .height(28.dp)
+            .clip(RoundedCornerShape(7.dp))
+            .clickable(onClick = onClick)
+            .border(
+                1.dp,
+                if (active) AmberPulse else ObsidianOutline.copy(alpha = 0.6f),
+                RoundedCornerShape(7.dp)
+            ),
+        color = if (active) AmberPulse.copy(alpha = 0.22f) else ObsidianSurfaceElevated
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (active) AmberPulse else TextSecondary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun HidToolbarIconPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    desc: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .size(width = 32.dp, height = 28.dp)
+            .clip(RoundedCornerShape(7.dp))
+            .clickable(onClick = onClick)
+            .border(1.dp, ObsidianOutline.copy(alpha = 0.6f), RoundedCornerShape(7.dp)),
+        color = ObsidianSurfaceElevated
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = desc,
+                tint = TextSecondary,
+                modifier = Modifier.size(15.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun HidDeckKey(
     label: String,
     modifier: Modifier = Modifier,
     compact: Boolean,
+    keyHeight: Dp = if (compact) 34.dp else 44.dp,
+    actionKey: Boolean = false,
     highlighted: Boolean = false,
     onClick: () -> Unit
 ) {
+    val bgColor = when {
+        highlighted -> AmberPulse.copy(alpha = 0.24f)
+        actionKey -> ObsidianSurfaceElevated
+        else -> ObsidianSurfaceHigh
+    }
     Surface(
         modifier = modifier
-            .height(if (compact) 30.dp else 36.dp)
+            .height(keyHeight)
             .clip(RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
             .border(
                 width = 1.dp,
-                color = if (highlighted) AmberPulse else ObsidianOutline.copy(alpha = 0.75f),
+                color = if (highlighted) AmberPulse else ObsidianOutline.copy(alpha = 0.55f),
                 shape = RoundedCornerShape(7.dp)
             ),
-        color = if (highlighted) AmberPulse.copy(alpha = 0.22f) else ObsidianSurfaceHigh
+        color = bgColor
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = label,
-                fontFamily = JetBrainsMonoFamily,
-                fontSize = if (compact) 10.sp else 11.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (highlighted) AmberPulse else TextPrimary,
+                fontSize = when {
+                    actionKey -> if (compact) 11.sp else 13.sp
+                    label == "space" -> if (compact) 11.sp else 12.sp
+                    else -> if (compact) 14.sp else 17.sp
+                },
+                fontWeight = if (actionKey) FontWeight.SemiBold else FontWeight.Normal,
+                color = when {
+                    highlighted -> AmberPulse
+                    actionKey -> TextSecondary
+                    label == "space" -> TextMuted
+                    else -> TextPrimary
+                },
                 maxLines = 1
             )
         }
@@ -683,27 +1071,45 @@ private fun HidDeckIconKey(
     desc: String,
     modifier: Modifier = Modifier,
     compact: Boolean,
+    keyHeight: Dp = if (compact) 34.dp else 44.dp,
+    actionKey: Boolean = false,
+    highlighted: Boolean = false,
     accent: Boolean = false,
     onClick: () -> Unit
 ) {
+    val bgColor = when {
+        accent -> CyanElectric
+        highlighted -> AmberPulse.copy(alpha = 0.24f)
+        actionKey -> ObsidianSurfaceElevated
+        else -> ObsidianSurfaceHigh
+    }
+    val shape = if (accent) RoundedCornerShape(18.dp) else RoundedCornerShape(7.dp)
     Surface(
         modifier = modifier
-            .height(if (compact) 30.dp else 36.dp)
-            .clip(RoundedCornerShape(7.dp))
+            .height(keyHeight)
+            .clip(shape)
             .clickable(onClick = onClick)
             .border(
                 width = 1.dp,
-                color = if (accent) CyanElectric.copy(alpha = 0.7f) else ObsidianOutline.copy(alpha = 0.75f),
-                shape = RoundedCornerShape(7.dp)
+                color = when {
+                    accent -> CyanElectric
+                    highlighted -> AmberPulse
+                    else -> ObsidianOutline.copy(alpha = 0.55f)
+                },
+                shape = shape
             ),
-        color = if (accent) CyanElectric.copy(alpha = 0.18f) else ObsidianSurfaceHigh
+        color = bgColor
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = desc,
-                tint = if (accent) CyanElectric else TextPrimary,
-                modifier = Modifier.size(if (compact) 14.dp else 16.dp)
+                tint = when {
+                    accent -> ObsidianBg
+                    highlighted -> AmberPulse
+                    else -> TextPrimary
+                },
+                modifier = Modifier.size(if (compact) 17.dp else 20.dp)
             )
         }
     }
