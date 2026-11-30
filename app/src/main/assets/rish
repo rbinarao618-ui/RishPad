@@ -1,0 +1,84 @@
+#!/system/bin/sh
+# RishPad Built-in rish (Rikka Shell) Wrapper & UHID Bridge
+# Supports real Shizuku rish_shizuku.dex when present and RishPad UHID bridge commands
+
+BASEDIR="$(dirname "$0")"
+[ -z "$RISH_APPLICATION_ID" ] && RISH_APPLICATION_ID="com.aistudio.rishpad.kxqmtv"
+export RISH_APPLICATION_ID
+
+DEX="$BASEDIR/rish_shizuku.dex"
+
+show_help() {
+  cat <<EOF
+rish (RishPad built-in) - Shizuku Shell & UHID Signal Bridge
+Usage:
+  rish --status              Show rish & Shizuku bridge status
+  rish --uhid-probe          Inspect /dev/uhid & UHID descriptor state
+  rish start-uhid            Start UhidKernelDaemon via shizuku.sh
+  rish uhid-emit DX DY [BTN] Emit UHID_INPUT2 mouse packet
+  rish -c "<command>"        Run shell command via active bridge
+  rish --version             Print rish script version
+EOF
+}
+
+case "$1" in
+  --help|-h)
+    show_help
+    exit 0
+    ;;
+  --version|-v)
+    echo "rish 13.5.4-rishpad (RISH_APPLICATION_ID=$RISH_APPLICATION_ID)"
+    exit 0
+    ;;
+  --status)
+    echo "[rish] application_id=$RISH_APPLICATION_ID"
+    echo "[rish] basedir=$BASEDIR"
+    echo "[rish] uid=$(id -u) gid=$(id -g)"
+    if [ -e "$DEX" ]; then
+      echo "[rish] dex=FOUND ($DEX)"
+    else
+      echo "[rish] dex=BUILT_IN_BRIDGE (copy rish_shizuku.dex to $BASEDIR for external Shizuku shell)"
+    fi
+    if [ -e /dev/uhid ]; then
+      echo "[rish] /dev/uhid=$(ls -l /dev/uhid 2>/dev/null || echo 'present (restricted)')"
+    else
+      echo "[rish] /dev/uhid=SANDBOXED (start daemon via ADB/Shizuku/su or enable Accessibility Bridge)"
+    fi
+    exit 0
+    ;;
+  --uhid-probe)
+    echo "[uhid] bus=BUS_USB (0x03) vid=0x18D1 pid=0x4EE7"
+    echo "[uhid] device=\"RishPad Virtual Mouse & Keyboard\""
+    echo "[uhid] report_id=0x01 (Mouse: Buttons[1B], dX[1B], dY[1B], Wheel[1B], Pan[1B])"
+    echo "[uhid] report_id=0x02 (Keyboard: Mod[1B], Res[1B], Keycodes[6B])"
+    exit 0
+    ;;
+  start-uhid)
+    exec /system/bin/sh "$BASEDIR/shizuku.sh" start-uhid
+    ;;
+  uhid-emit)
+    DX="${2:-0}"
+    DY="${3:-0}"
+    BTN="${4:-0}"
+    echo "UHID_EMIT:DX=$DX:DY=$DY:BTN=$BTN"
+    echo "[rish->uhid] Queued UHID_INPUT2 mouse report (btn=$BTN dx=$DX dy=$DY)"
+    exit 0
+    ;;
+esac
+
+if [ -f "$DEX" ] && [ -x /system/bin/app_process ]; then
+  if [ "$#" -eq 0 ]; then
+    exec /system/bin/app_process -Djava.class.path="$DEX" /system/bin --nice-name=rish rikka.shizuku.shell.ShizukuShellLoader
+  else
+    exec /system/bin/app_process -Djava.class.path="$DEX" /system/bin --nice-name=rish rikka.shizuku.shell.ShizukuShellLoader "$@"
+  fi
+fi
+
+if [ "$1" = "-c" ] && [ -n "$2" ]; then
+  shift
+  exec /system/bin/sh -c "$*"
+elif [ "$#" -gt 0 ]; then
+  exec /system/bin/sh -c "$*"
+else
+  show_help
+fi

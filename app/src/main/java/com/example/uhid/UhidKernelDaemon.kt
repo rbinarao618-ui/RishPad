@@ -1,0 +1,450 @@
+package com.example.uhid
+
+import android.annotation.SuppressLint
+import android.hardware.input.InputManager
+import android.os.Build
+import android.os.Looper
+import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.MotionEvent
+import java.io.BufferedReader
+import java.io.FileDescriptor
+import java.io.InputStreamReader
+import java.io.PrintWriter
+import java.lang.reflect.Method
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Privileged / Shell UHID & InputManager Daemon.
+ * Launched via ADB (`adb shell CLASSPATH=... app_process /system/bin com.example.uhid.UhidKernelDaemon`),
+ * `rish start-uhid`, `shizuku.sh start-uhid`, or `su`.
+ *
+ * Tier 1 (KERN_UHID): Opens Linux `/dev/uhid`, sends `UHID_CREATE2`, waits for kernel `UHID_START`,
+ *   verifies registration in Android `InputManager` (`InputDevice`), and streams `UHID_INPUT2` packets.
+ *   Android's InputReader + PointerController automatically display the ACTUAL default system mouse cursor!
+ * Tier 2 (SHIZUKU_INJECT): If `/dev/uhid` is denied (e.g. SELinux/DAC on stock UID 2000), uses
+ *   `InputManager.injectInputEvent` (`SOURCE_MOUSE` / `SOURCE_KEYBOARD`) with `INJECT_EVENTS`.
+ */
+object UhidKernelDaemon {
+    const val PORT = 47891
+    const val DEVICE_NAME = "RishPad Virtual Mouse & Keyboard"
+
+    private val running = AtomicBoolean(true)
+    private var uhidFd: FileDescriptor? = null
+    private var uhidReaderThread: Thread? = null
+    @Volatile
+    private var uhidStartedByKernel = false
+    @Volatile
+    private var registeredInputDeviceId: Int = -1
+    @Volatile
+    private var uhidOpenError: String = ""
+    private var mode: String = "DISCONNECTED"
+
+    private var inputManagerInstance: Any? = null
+    private var injectMethod: Method? = null
+    private var setActionButtonMethod: Method? = null
+
+    private var cursorX = 540f
+    private var cursorY = 960f
+    private var prevButtons = 0
+    private var downTime = 0L
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        if (Looper.getMainLooper() == null) {
+            @Suppress("DEPRECATION")
+            Looper.prepareMainLooper()
+        }
+
+        initInputManagerReflection()
+
+        if (!tryOpenKernelUhid()) {
+            mode = if (injectMethod != null) "SHIZUKU_INJECT" else "UNPRIVILEGED"
+        }
+
+        println(
+            "RishPad UHID Daemon listening on 127.0.0.1:$PORT " +
+                "mode=$mode uid=${Os.getuid()} devId=$registeredInputDeviceId err=$uhidOpenError"
+        )
+
+        val server = ServerSocket(PORT, 4, InetAddress.getByName("127.0.0.1"))
+        Runtime.getRuntime().addShutdownHook(Thread {
+            cleanup()
+            runCatching { server.close() }
+        })
+
+        while (running.get()) {
+            val client = runCatching { server.accept() }.getOrNull() ?: break
+            handleClient(client)
+        }
+        cleanup()
+    }
+
+    private fun tryOpenKernelUhid(): Boolean {
+        return try {
+            val fd = Os.open("/dev/uhid", OsConstants.O_RDWR or OsConstants.O_NONBLOCK, 0)
+            uhidFd = fd
+            mode = "KERN_UHID"
+            startUhidReaderThread(fd)
+
+            // Register real Linux kernel USB Mouse + Keyboard via UHID_CREATE2
+            val create2 = UhidProtocol.padToKernelStruct(
+                UhidProtocol.buildCreate2Event(
+                    name = DEVICE_NAME,
+                    bus = UhidBusType.BUS_USB
+                )
+            )
+            Os.write(fd, create2, 0, create2.size)
+
+            // Wait briefly for kernel hid-generic + Android InputManager to register the InputDevice
+            val deadline = SystemClock.uptimeMillis() + 650L
+            while (SystemClock.uptimeMillis() < deadline) {
+                val devId = findRegisteredUhidInputDeviceId()
+                if (devId > 0) {
+                    registeredInputDeviceId = devId
+                    break
+                }
+                Thread.sleep(45)
+            }
+            true
+        } catch (e: ErrnoException) {
+            uhidOpenError = Os.strerror(e.errno) ?: "errno=${e.errno}"
+            System.err.println("Cannot open /dev/uhid (${uhidOpenError}); using InputManager injection")
+            false
+        } catch (t: Throwable) {
+            uhidOpenError = t.message ?: "unknown"
+            System.err.println("Cannot open /dev/uhid (${uhidOpenError}); using InputManager injection")
+            false
+        }
+    }
+
+    private fun startUhidReaderThread(fd: FileDescriptor) {
+        val thread = Thread({
+            val buf = ByteArray(UhidProtocol.UHID_EVENT_STRUCT_SIZE)
+            while (running.get() && uhidFd != null) {
+                try {
+                    val read = Os.read(fd, buf, 0, buf.size)
+                    if (read >= 4) {
+                        val evType = ByteBuffer.wrap(buf, 0, 4)
+                            .order(ByteOrder.LITTLE_ENDIAN)
+                            .int
+                        when (evType) {
+                            UhidEventType.UHID_START.code -> {
+                                uhidStartedByKernel = true
+                                if (registeredInputDeviceId <= 0) {
+                                    registeredInputDeviceId = findRegisteredUhidInputDeviceId()
+                                }
+                            }
+                            UhidEventType.UHID_STOP.code -> uhidStartedByKernel = false
+                        }
+                    } else {
+                        Thread.sleep(25)
+                    }
+                } catch (e: ErrnoException) {
+                    if (e.errno == OsConstants.EAGAIN) {
+                        Thread.sleep(30)
+                    } else {
+                        break
+                    }
+                } catch (_: Throwable) {
+                    break
+                }
+            }
+        }, "uhid-kernel-reader")
+        thread.isDaemon = true
+        thread.start()
+        uhidReaderThread = thread
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun initInputManagerReflection() {
+        try {
+            val imClass = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                runCatching { Class.forName("android.hardware.input.InputManagerGlobal") }
+                    .getOrElse { InputManager::class.java }
+            } else {
+                InputManager::class.java
+            }
+            val getInstance = imClass.getMethod("getInstance")
+            inputManagerInstance = getInstance.invoke(null)
+            injectMethod = imClass.getMethod(
+                "injectInputEvent",
+                InputEvent::class.java,
+                Int::class.javaPrimitiveType
+            )
+            setActionButtonMethod = runCatching {
+                MotionEvent::class.java.getMethod("setActionButton", Int::class.javaPrimitiveType)
+            }.getOrNull()
+        } catch (t: Throwable) {
+            System.err.println("InputManager reflection init failed: ${t.message}")
+        }
+    }
+
+    private fun findRegisteredUhidInputDeviceId(): Int {
+        return runCatching {
+            val ids = InputDevice.getDeviceIds()
+            ids.firstOrNull { id ->
+                val dev = InputDevice.getDevice(id)
+                dev != null && dev.name.contains("RishPad", ignoreCase = true)
+            } ?: -1
+        }.getOrDefault(-1)
+    }
+
+    private fun statusLine(): String {
+        if (mode == "KERN_UHID" && registeredInputDeviceId <= 0) {
+            registeredInputDeviceId = findRegisteredUhidInputDeviceId()
+        }
+        return "MODE:$mode:DEVID=$registeredInputDeviceId:STARTED=$uhidStartedByKernel:UID=${Os.getuid()}:ERR=$uhidOpenError"
+    }
+
+    private fun handleClient(socket: Socket) {
+        socket.use { sock ->
+            val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+            val writer = PrintWriter(sock.getOutputStream(), true)
+            writer.println("HELLO:${statusLine()}")
+
+            while (running.get()) {
+                val line = reader.readLine() ?: break
+                when {
+                    line == "PING" -> writer.println(statusLine())
+                    line.startsWith("CURSOR:") -> {
+                        val parts = line.removePrefix("CURSOR:").split(",")
+                        if (parts.size == 2) {
+                            cursorX = parts[0].toFloatOrNull() ?: cursorX
+                            cursorY = parts[1].toFloatOrNull() ?: cursorY
+                        }
+                    }
+                    line.startsWith("UHID:") -> {
+                        val bytes = runCatching {
+                            UhidProtocol.fromCompactHex(line.removePrefix("UHID:"))
+                        }.getOrNull() ?: continue
+                        processUhidBytes(bytes)
+                    }
+                    line == "DESTROY" -> {
+                        destroyKernelDevice()
+                        writer.println("OK:DESTROY")
+                    }
+                    line == "QUIT" -> {
+                        running.set(false)
+                        writer.println("BYE")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private fun processUhidBytes(compactFrame: ByteArray) {
+        val fd = uhidFd
+        if (fd != null && mode == "KERN_UHID") {
+            // Avoid double-creating if we already created the kernel device on startup
+            if (compactFrame.size >= 4) {
+                val evType = ByteBuffer.wrap(compactFrame, 0, 4)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .int
+                if (evType == UhidEventType.UHID_CREATE2.code && registeredInputDeviceId > 0) {
+                    return
+                }
+            }
+            val padded = UhidProtocol.padToKernelStruct(compactFrame)
+            runCatching { Os.write(fd, padded, 0, padded.size) }
+                .onFailure { System.err.println("/dev/uhid write failed: ${it.message}") }
+            return
+        }
+
+        if (mode == "SHIZUKU_INJECT") {
+            UhidProtocol.decodeMouseInput2Event(compactFrame)?.let { mouse ->
+                injectMouseReport(mouse)
+                return
+            }
+            UhidProtocol.decodeKeyboardInput2Event(compactFrame)?.let { kbd ->
+                injectKeyboardReport(kbd)
+            }
+        }
+    }
+
+    private fun injectMouseReport(report: DecodedMouseReport) {
+        val now = SystemClock.uptimeMillis()
+        cursorX = (cursorX + report.dx).coerceAtLeast(0f)
+        cursorY = (cursorY + report.dy).coerceAtLeast(0f)
+
+        val buttonState = toAndroidButtonState(report.buttonsMask)
+        val pressedDiff = report.buttonsMask and prevButtons.inv()
+        val releasedDiff = prevButtons and report.buttonsMask.inv()
+
+        if (pressedDiff != 0 && prevButtons == 0) {
+            downTime = now
+            sendMouseMotion(downTime, now, MotionEvent.ACTION_DOWN, buttonState, 0, 0f, 0f)
+            val btn = firstChangedButton(pressedDiff)
+            sendMouseMotion(downTime, now, MotionEvent.ACTION_BUTTON_PRESS, buttonState, btn, 0f, 0f)
+        } else if (pressedDiff != 0) {
+            val btn = firstChangedButton(pressedDiff)
+            sendMouseMotion(downTime, now, MotionEvent.ACTION_BUTTON_PRESS, buttonState, btn, 0f, 0f)
+        }
+
+        if (report.dx != 0 || report.dy != 0) {
+            val action = if (buttonState != 0) MotionEvent.ACTION_MOVE else MotionEvent.ACTION_HOVER_MOVE
+            sendMouseMotion(if (buttonState != 0) downTime else now, now, action, buttonState, 0, 0f, 0f)
+        }
+
+        if (report.wheel != 0 || report.pan != 0) {
+            sendMouseMotion(
+                now,
+                now,
+                MotionEvent.ACTION_SCROLL,
+                buttonState,
+                0,
+                report.wheel.toFloat(),
+                report.pan.toFloat()
+            )
+        }
+
+        if (releasedDiff != 0) {
+            val btn = firstChangedButton(releasedDiff)
+            sendMouseMotion(downTime, now, MotionEvent.ACTION_BUTTON_RELEASE, buttonState, btn, 0f, 0f)
+            if (report.buttonsMask == 0) {
+                sendMouseMotion(downTime, now, MotionEvent.ACTION_UP, 0, 0, 0f, 0f)
+            }
+        }
+
+        prevButtons = report.buttonsMask
+    }
+
+    private fun sendMouseMotion(
+        downT: Long,
+        eventT: Long,
+        action: Int,
+        buttonState: Int,
+        actionButton: Int,
+        vScroll: Float,
+        hScroll: Float
+    ) {
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_MOUSE
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                x = cursorX
+                y = cursorY
+                pressure = if (buttonState != 0) 1f else 0f
+                size = 1f
+                if (action == MotionEvent.ACTION_SCROLL) {
+                    setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+                    setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
+                }
+            }
+        )
+        val ev = MotionEvent.obtain(
+            downT,
+            eventT,
+            action,
+            1,
+            props,
+            coords,
+            0,
+            buttonState,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0
+        )
+        if (actionButton != 0) {
+            runCatching { setActionButtonMethod?.invoke(ev, actionButton) }
+        }
+        injectEvent(ev)
+        ev.recycle()
+    }
+
+    private fun injectKeyboardReport(report: DecodedKeyboardReport) {
+        val now = SystemClock.uptimeMillis()
+        val meta = HidKeyCodes.toAndroidMetaState(report.modifierMask)
+        for (usage in report.keyCodes) {
+            val keyCode = HidKeyCodes.toAndroidKeyCode(usage)
+            if (keyCode != KeyEvent.KEYCODE_UNKNOWN) {
+                val down = KeyEvent(
+                    now,
+                    now,
+                    KeyEvent.ACTION_DOWN,
+                    keyCode,
+                    0,
+                    meta,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD,
+                    0,
+                    0,
+                    InputDevice.SOURCE_KEYBOARD
+                )
+                val up = KeyEvent(
+                    now,
+                    now + 12,
+                    KeyEvent.ACTION_UP,
+                    keyCode,
+                    0,
+                    meta,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD,
+                    0,
+                    0,
+                    InputDevice.SOURCE_KEYBOARD
+                )
+                injectEvent(down)
+                injectEvent(up)
+            }
+        }
+    }
+
+    private fun injectEvent(event: InputEvent) {
+        val im = inputManagerInstance ?: return
+        val method = injectMethod ?: return
+        runCatching {
+            method.invoke(im, event, 0)
+        }.onFailure { err ->
+            System.err.println("injectInputEvent failed: ${err.cause?.message ?: err.message}")
+        }
+    }
+
+    private fun toAndroidButtonState(mask: Int): Int {
+        var state = 0
+        if (mask and UhidProtocol.MOUSE_BTN_LEFT != 0) state = state or MotionEvent.BUTTON_PRIMARY
+        if (mask and UhidProtocol.MOUSE_BTN_RIGHT != 0) state = state or MotionEvent.BUTTON_SECONDARY
+        if (mask and UhidProtocol.MOUSE_BTN_MIDDLE != 0) state = state or MotionEvent.BUTTON_TERTIARY
+        return state
+    }
+
+    private fun firstChangedButton(diff: Int): Int = when {
+        diff and UhidProtocol.MOUSE_BTN_LEFT != 0 -> MotionEvent.BUTTON_PRIMARY
+        diff and UhidProtocol.MOUSE_BTN_RIGHT != 0 -> MotionEvent.BUTTON_SECONDARY
+        diff and UhidProtocol.MOUSE_BTN_MIDDLE != 0 -> MotionEvent.BUTTON_TERTIARY
+        else -> 0
+    }
+
+    private fun destroyKernelDevice() {
+        val fd = uhidFd ?: return
+        val destroy = UhidProtocol.padToKernelStruct(
+            UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_DESTROY)
+        )
+        runCatching { Os.write(fd, destroy, 0, destroy.size) }
+        registeredInputDeviceId = -1
+        uhidStartedByKernel = false
+    }
+
+    private fun cleanup() {
+        destroyKernelDevice()
+        uhidFd?.let { runCatching { Os.close(it) } }
+        uhidFd = null
+    }
+}

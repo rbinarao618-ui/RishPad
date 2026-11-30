@@ -1,0 +1,179 @@
+package com.example
+
+import android.content.Context
+import android.content.pm.PackageManager
+import androidx.test.core.app.ApplicationProvider
+import com.example.adb.AdbKeyManager
+import com.example.adb.Spake25519
+import com.example.adb.WirelessDebuggingManager
+import com.example.shizuku.BuiltInScript
+import com.example.shizuku.ShizukuAssetManager
+import com.example.uhid.HidKeyCodes
+import com.example.uhid.UhidBusEngine
+import com.example.uhid.UhidEventType
+import com.example.uhid.UhidProtocol
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.interfaces.RSAPublicKey
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class UhidAndScriptsTest {
+
+    @Test
+    fun `uhid mouse report encodes and decodes signed deltas`() {
+        val report = UhidProtocol.buildMouseHidReport(
+            buttonsMask = UhidProtocol.MOUSE_BTN_LEFT,
+            dx = -42,
+            dy = 85,
+            wheel = -3,
+            pan = 2
+        )
+        val frame = UhidProtocol.buildInput2Event(report)
+        val decoded = UhidProtocol.decodeMouseInput2Event(frame)
+
+        assertNotNull(decoded)
+        assertEquals(UhidProtocol.MOUSE_BTN_LEFT, decoded!!.buttonsMask)
+        assertEquals(-42, decoded.dx)
+        assertEquals(85, decoded.dy)
+        assertEquals(-3, decoded.wheel)
+        assertEquals(2, decoded.pan)
+    }
+
+    @Test
+    fun `uhid keyboard report encodes and decodes hid key usage`() {
+        val report = UhidProtocol.buildKeyboardHidReport(
+            modifierMask = HidKeyCodes.MOD_LEFT_CTRL or HidKeyCodes.MOD_LEFT_ALT,
+            keyCodes = listOf(HidKeyCodes.KEY_T)
+        )
+        val frame = UhidProtocol.buildInput2Event(report)
+        val decoded = UhidProtocol.decodeKeyboardInput2Event(frame)
+
+        assertNotNull(decoded)
+        assertEquals(HidKeyCodes.MOD_LEFT_CTRL or HidKeyCodes.MOD_LEFT_ALT, decoded!!.modifierMask)
+        assertEquals(listOf(HidKeyCodes.KEY_T), decoded.keyCodes)
+    }
+
+    @Test
+    fun `uhid create2 event carries authentic header and descriptor`() {
+        val create2 = UhidProtocol.buildCreate2Event("TestVirtualMouse")
+        val buf = ByteBuffer.wrap(create2).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(UhidEventType.UHID_CREATE2.code, buf.int)
+        assertTrue(create2.size > 280)
+    }
+
+    @Test
+    fun `trackpad delta updates virtual mouse guider through uhid`() {
+        UhidBusEngine.centerCursor()
+        UhidBusEngine.updateGuiderBounds(1000f, 1000f)
+        val beforeX = UhidBusEngine.state.value.cursorNormX
+        val beforeCount = UhidBusEngine.state.value.packetsSent
+
+        UhidBusEngine.dispatchTrackpadDelta(40f, -20f)
+        val after = UhidBusEngine.state.value
+
+        assertTrue(after.cursorNormX > beforeX)
+        assertTrue(after.packetsSent > beforeCount)
+    }
+
+    @Test
+    fun `keyboard button toggles virtual keyboard deck state`() {
+        val initial = UhidBusEngine.state.value.virtualKeyboardOpen
+        UhidBusEngine.toggleVirtualKeyboard()
+        assertEquals(!initial, UhidBusEngine.state.value.virtualKeyboardOpen)
+        UhidBusEngine.setVirtualKeyboardOpen(false)
+    }
+
+    @Test
+    fun `shizuku asset manager provisions rish and shizuku sh`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = ShizukuAssetManager(context)
+        val status = manager.ensureProvisionedAndInspect()
+
+        assertEquals(2, status.scripts.size)
+        val rish = status.scripts.first { it.script == BuiltInScript.RISH }
+        val shizukuSh = status.scripts.first { it.script == BuiltInScript.SHIZUKU_SH }
+
+        assertTrue(rish.content.contains("RISH_APPLICATION_ID"))
+        assertTrue(shizukuSh.content.contains("SHIZUKU_PKG"))
+        assertTrue(shizukuSh.content.contains("UhidKernelDaemon"))
+    }
+
+    @Test
+    fun `kernel struct padding and hid android keycode mapping work`() {
+        val create2 = UhidProtocol.buildCreate2Event("RishPad Kernel Mouse")
+        val padded = UhidProtocol.padToKernelStruct(create2)
+        assertEquals(UhidProtocol.UHID_EVENT_STRUCT_SIZE, padded.size)
+
+        val hex = UhidProtocol.toCompactHex(create2)
+        val roundTrip = UhidProtocol.fromCompactHex(hex)
+        assertEquals(create2.size, roundTrip.size)
+
+        assertEquals(android.view.KeyEvent.KEYCODE_A, HidKeyCodes.toAndroidKeyCode(HidKeyCodes.KEY_A))
+        assertEquals(android.view.KeyEvent.KEYCODE_ENTER, HidKeyCodes.toAndroidKeyCode(HidKeyCodes.KEY_ENTER))
+        assertTrue(HidKeyCodes.toAndroidMetaState(HidKeyCodes.MOD_LEFT_CTRL) != 0)
+    }
+
+    @Test
+    fun `spake25519 client and server derive matching aes-gcm key and decrypt peerinfo`() {
+        assertTrue(Spake25519.isOnCurve(Spake25519.POINT_M))
+        assertTrue(Spake25519.isOnCurve(Spake25519.POINT_N))
+
+        val password = "123456adb-keying-material".toByteArray(Charsets.UTF_8)
+        val client = Spake25519.Session(
+            isClient = true,
+            myName = "adb pair client".toByteArray(Charsets.US_ASCII),
+            theirName = "adb pair server".toByteArray(Charsets.US_ASCII),
+            password = password
+        )
+        val server = Spake25519.Session(
+            isClient = false,
+            myName = "adb pair server".toByteArray(Charsets.US_ASCII),
+            theirName = "adb pair client".toByteArray(Charsets.US_ASCII),
+            password = password
+        )
+
+        val clientKey = client.processMessage(server.generateMessage())
+        val serverKey = server.processMessage(client.generateMessage())
+        assertEquals(16, clientKey.size)
+        assertArrayEquals(clientKey, serverKey)
+
+        val plain = "rishpad@android".toByteArray(Charsets.UTF_8)
+        val cipher = Spake25519.aesGcmEncrypt(clientKey, 0L, plain)
+        val decrypted = Spake25519.aesGcmDecrypt(serverKey, 0L, cipher)
+        assertArrayEquals(plain, decrypted)
+    }
+
+    @Test
+    fun `adb key manager builds persistent rsa identity and 524-byte android pubkey`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val keyManager = AdbKeyManager(context)
+        val identity = keyManager.getOrCreateIdentity()
+        val pubKey = identity.keyPair.public as RSAPublicKey
+
+        val struct = AdbKeyManager.encodeAndroidRsaPublicKey(pubKey)
+        assertEquals(524, struct.size)
+        assertEquals("CN=RishPad", identity.certificate.subjectX500Principal.name)
+
+        val payload = keyManager.getAdbPublicKeyPayload(pubKey)
+        assertTrue(String(payload, Charsets.UTF_8).contains("rishpad@android"))
+    }
+
+    @Test
+    fun `wireless debugging support reflects wifi feature on android 11 plus`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        Shadows.shadowOf(context.packageManager)
+            .setSystemFeature(PackageManager.FEATURE_WIFI, true)
+        assertTrue(WirelessDebuggingManager.isSupported(context))
+    }
+}

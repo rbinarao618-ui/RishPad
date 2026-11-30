@@ -1,0 +1,6 @@
+{
+  "name": "RishPad",
+  "description": "Built-in rish & shizuku.sh shell workspace with a floating UHID trackpad, keyboard deck, and virtual mouse guider.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

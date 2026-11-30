@@ -1,0 +1,659 @@
+package com.example.uhid
+
+import com.example.accessibility.RishPadAccessibilityService
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+enum class UhidPacketChannel {
+    LIFECYCLE,
+    MOUSE,
+    KEYBOARD,
+    SYNTHETIC_SIM
+}
+
+data class UhidPacketRecord(
+    val id: Long,
+    val timestamp: String,
+    val eventType: UhidEventType,
+    val channel: UhidPacketChannel,
+    val reportHex: String,
+    val uhidFrameHex: String,
+    val decodedSummary: String
+)
+
+data class UhidBusState(
+    val deviceAttached: Boolean = false,
+    val deviceOpen: Boolean = false,
+    val deviceName: String = "RishPad Virtual Mouse & Keyboard",
+    val busType: UhidBusType = UhidBusType.BUS_USB,
+    val bridgeMode: DaemonBridgeMode = DaemonBridgeMode.SIM_LOOPBACK,
+    val kernelInputDeviceId: Int = -1,
+    val preferNativeDefaultCursor: Boolean = true,
+    val accessibilityBridgeActive: Boolean = false,
+    val cursorNormX: Float = 0.5f,
+    val cursorNormY: Float = 0.45f,
+    val guiderWidthPx: Float = 1080f,
+    val guiderHeightPx: Float = 1920f,
+    val activeButtonsMask: Int = 0,
+    val activeModifiersMask: Int = 0,
+    val sensitivity: Float = 1.4f,
+    val accelerationEnabled: Boolean = true,
+    val naturalScroll: Boolean = false,
+    val packetsSent: Long = 0L,
+    val bytesTransmitted: Long = 0L,
+    val lastMouseDx: Int = 0,
+    val lastMouseDy: Int = 0,
+    val lastWheel: Int = 0,
+    val lastReportHex: String = "01 00 00 00 00 00",
+    val lastKeyLabel: String = "IDLE",
+    val lastClickPulseId: Long = 0L,
+    val lastClickLabel: String = "",
+    val scrollAccumulator: Float = 0f,
+    val signalGeneratorRunning: Boolean = false,
+    val virtualKeyboardOpen: Boolean = false,
+    val overlayRunning: Boolean = false,
+    val typedBuffer: String = "",
+    val telemetryLog: List<UhidPacketRecord> = emptyList()
+)
+
+/**
+ * Shared UHID Bus & Hardware Input Bridge Engine.
+ * Encodes trackpad gestures & keyboard taps into real struct uhid_event frames and forwards them to:
+ * 1) UhidKernelDaemon (/dev/uhid KERN_UHID with Android's actual default OS cursor, or SHIZUKU_INJECT),
+ * 2) RishPadAccessibilityService (Zero Wireless Debugging / Zero ADB / Zero Root on-device bridge), and
+ * 3) Local Virtual Mouse Guider cursor & packet telemetry stream.
+ */
+object UhidBusEngine {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val packetIdGen = AtomicLong(1L)
+    private val clickIdGen = AtomicLong(1L)
+    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    private val _state = MutableStateFlow(UhidBusState())
+    val state: StateFlow<UhidBusState> = _state.asStateFlow()
+
+    private var simJob: Job? = null
+    private var fracDx = 0f
+    private var fracDy = 0f
+    private var fracWheel = 0f
+    private var fracPan = 0f
+
+    init {
+        attachVirtualDevice()
+    }
+
+    fun setPreferNativeDefaultCursor(prefer: Boolean) {
+        _state.update { it.copy(preferNativeDefaultCursor = prefer) }
+    }
+
+    fun refreshBridgeStatus() {
+        UhidDaemonClient.probeAndConnect { probe ->
+            val a11yActive = RishPadAccessibilityService.current() != null
+            val resolved = probe.mode ?: if (a11yActive) {
+                DaemonBridgeMode.A11Y_BRIDGE
+            } else {
+                DaemonBridgeMode.SIM_LOOPBACK
+            }
+            _state.update {
+                it.copy(
+                    bridgeMode = resolved,
+                    kernelInputDeviceId = probe.inputDeviceId,
+                    accessibilityBridgeActive = a11yActive
+                )
+            }
+            if (probe.mode != null) {
+                val curr = _state.value
+                UhidDaemonClient.sendCursorSync(
+                    curr.cursorNormX * curr.guiderWidthPx,
+                    curr.cursorNormY * curr.guiderHeightPx
+                )
+            }
+        }
+    }
+
+    fun setAccessibilityBridgeActive(active: Boolean) {
+        _state.update { curr ->
+            val daemonMode = UhidDaemonClient.connectedDaemonMode
+            val resolved = daemonMode ?: if (active) {
+                DaemonBridgeMode.A11Y_BRIDGE
+            } else {
+                DaemonBridgeMode.SIM_LOOPBACK
+            }
+            curr.copy(accessibilityBridgeActive = active, bridgeMode = resolved)
+        }
+    }
+
+    fun attachVirtualDevice(busType: UhidBusType = _state.value.busType) {
+        val createFrame = UhidProtocol.buildCreate2Event(
+            name = _state.value.deviceName,
+            bus = busType
+        )
+        val startFrame = UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_START)
+        val openFrame = UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_OPEN)
+
+        UhidDaemonClient.sendUhidFrame(createFrame)
+        _state.update { it.copy(deviceAttached = true, deviceOpen = true, busType = busType) }
+
+        recordFrame(
+            eventType = UhidEventType.UHID_CREATE2,
+            channel = UhidPacketChannel.LIFECYCLE,
+            hidReport = UhidProtocol.HID_REPORT_DESCRIPTOR,
+            uhidFrame = createFrame,
+            summary = "Register '${_state.value.deviceName}' on ${busType.label} (${UhidProtocol.HID_REPORT_DESCRIPTOR.size}B RD)"
+        )
+        recordFrame(
+            eventType = UhidEventType.UHID_START,
+            channel = UhidPacketChannel.LIFECYCLE,
+            hidReport = ByteArray(0),
+            uhidFrame = startFrame,
+            summary = "UHID stream started (${_state.value.bridgeMode.label})"
+        )
+        recordFrame(
+            eventType = UhidEventType.UHID_OPEN,
+            channel = UhidPacketChannel.LIFECYCLE,
+            hidReport = ByteArray(0),
+            uhidFrame = openFrame,
+            summary = "InputReader opened hidraw/input node"
+        )
+    }
+
+    fun detachVirtualDevice() {
+        stopSignalGenerator()
+        val closeFrame = UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_CLOSE)
+        val stopFrame = UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_STOP)
+        val destroyFrame = UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_DESTROY)
+
+        UhidDaemonClient.sendUhidFrame(destroyFrame)
+
+        recordFrame(
+            eventType = UhidEventType.UHID_CLOSE,
+            channel = UhidPacketChannel.LIFECYCLE,
+            hidReport = ByteArray(0),
+            uhidFrame = closeFrame,
+            summary = "Closed virtual HID consumer"
+        )
+        recordFrame(
+            eventType = UhidEventType.UHID_STOP,
+            channel = UhidPacketChannel.LIFECYCLE,
+            hidReport = ByteArray(0),
+            uhidFrame = stopFrame,
+            summary = "Stopped UHID stream"
+        )
+        recordFrame(
+            eventType = UhidEventType.UHID_DESTROY,
+            channel = UhidPacketChannel.LIFECYCLE,
+            hidReport = ByteArray(0),
+            uhidFrame = destroyFrame,
+            summary = "Destroyed virtual UHID device node"
+        )
+        _state.update { it.copy(deviceAttached = false, deviceOpen = false, activeButtonsMask = 0) }
+    }
+
+    fun updateGuiderBounds(widthPx: Float, heightPx: Float) {
+        if (widthPx > 10f && heightPx > 10f) {
+            _state.update { it.copy(guiderWidthPx = widthPx, guiderHeightPx = heightPx) }
+            val curr = _state.value
+            UhidDaemonClient.sendCursorSync(curr.cursorNormX * widthPx, curr.cursorNormY * heightPx)
+        }
+    }
+
+    fun setSensitivity(value: Float) {
+        _state.update { it.copy(sensitivity = value.coerceIn(0.4f, 3.5f)) }
+    }
+
+    fun setAccelerationEnabled(enabled: Boolean) {
+        _state.update { it.copy(accelerationEnabled = enabled) }
+    }
+
+    fun setNaturalScroll(enabled: Boolean) {
+        _state.update { it.copy(naturalScroll = enabled) }
+    }
+
+    fun setBusType(busType: UhidBusType) {
+        if (busType != _state.value.busType) {
+            if (_state.value.deviceAttached) {
+                detachVirtualDevice()
+            }
+            attachVirtualDevice(busType)
+        }
+    }
+
+    fun setOverlayRunning(running: Boolean) {
+        _state.update { it.copy(overlayRunning = running) }
+    }
+
+    fun toggleVirtualKeyboard() {
+        _state.update { it.copy(virtualKeyboardOpen = !it.virtualKeyboardOpen) }
+    }
+
+    fun setVirtualKeyboardOpen(open: Boolean) {
+        _state.update { it.copy(virtualKeyboardOpen = open) }
+    }
+
+    fun centerCursor() {
+        _state.update { it.copy(cursorNormX = 0.5f, cursorNormY = 0.45f) }
+        val curr = _state.value
+        UhidDaemonClient.sendCursorSync(curr.cursorNormX * curr.guiderWidthPx, curr.cursorNormY * curr.guiderHeightPx)
+    }
+
+    fun clearTelemetry() {
+        _state.update { it.copy(telemetryLog = emptyList()) }
+    }
+
+    fun clearTypedBuffer() {
+        _state.update { it.copy(typedBuffer = "") }
+    }
+
+    fun dispatchTrackpadDelta(rawDxPx: Float, rawDyPx: Float, synthetic: Boolean = false) {
+        ensureAttached()
+        val current = _state.value
+        val speed = hypot(rawDxPx, rawDyPx)
+        val accelFactor = if (current.accelerationEnabled) {
+            1f + (speed / 28f).coerceAtMost(1.35f)
+        } else {
+            1f
+        }
+        val gain = current.sensitivity * accelFactor
+        fracDx += rawDxPx * gain
+        fracDy += rawDyPx * gain
+
+        val dxInt = fracDx.roundToInt()
+        val dyInt = fracDy.roundToInt()
+        if (dxInt == 0 && dyInt == 0) return
+
+        fracDx -= dxInt
+        fracDy -= dyInt
+
+        var remX = dxInt
+        var remY = dyInt
+        while (remX != 0 || remY != 0) {
+            val chunkX = remX.coerceIn(-127, 127)
+            val chunkY = remY.coerceIn(-127, 127)
+            remX -= chunkX
+            remY -= chunkY
+            emitMousePacket(
+                buttonsMask = current.activeButtonsMask,
+                dx = chunkX,
+                dy = chunkY,
+                wheel = 0,
+                pan = 0,
+                channel = if (synthetic) UhidPacketChannel.SYNTHETIC_SIM else UhidPacketChannel.MOUSE
+            )
+        }
+    }
+
+    fun dispatchScrollDelta(rawDxPx: Float, rawDyPx: Float) {
+        ensureAttached()
+        val sign = if (_state.value.naturalScroll) 1f else -1f
+        fracWheel += (rawDyPx / 18f) * sign
+        fracPan += (rawDxPx / 18f) * sign
+
+        val wheelInt = fracWheel.roundToInt().coerceIn(-127, 127)
+        val panInt = fracPan.roundToInt().coerceIn(-127, 127)
+        if (wheelInt == 0 && panInt == 0) return
+
+        fracWheel -= wheelInt
+        fracPan -= panInt
+        emitMousePacket(
+            buttonsMask = _state.value.activeButtonsMask,
+            dx = 0,
+            dy = 0,
+            wheel = wheelInt,
+            pan = panInt,
+            channel = UhidPacketChannel.MOUSE
+        )
+    }
+
+    fun setMouseButton(buttonBit: Int, pressed: Boolean) {
+        ensureAttached()
+        val currentMask = _state.value.activeButtonsMask
+        val nextMask = if (pressed) currentMask or buttonBit else currentMask and buttonBit.inv()
+        if (nextMask != currentMask || pressed) {
+            val label = when (buttonBit) {
+                UhidProtocol.MOUSE_BTN_LEFT -> "LMB"
+                UhidProtocol.MOUSE_BTN_RIGHT -> "RMB"
+                UhidProtocol.MOUSE_BTN_MIDDLE -> "MMB"
+                else -> "BTN"
+            }
+            emitMousePacket(
+                buttonsMask = nextMask,
+                dx = 0,
+                dy = 0,
+                wheel = 0,
+                pan = 0,
+                channel = UhidPacketChannel.MOUSE,
+                clickPulseLabel = if (pressed) label else ""
+            )
+
+            // Zero-Wireless-Debugging On-Device Accessibility dispatch
+            if (UhidDaemonClient.connectedDaemonMode == null && _state.value.overlayRunning) {
+                val a11y = RishPadAccessibilityService.current()
+                val curr = _state.value
+                val xPx = curr.cursorNormX * curr.guiderWidthPx
+                val yPx = curr.cursorNormY * curr.guiderHeightPx
+                if (a11y != null) {
+                    if (buttonBit == UhidProtocol.MOUSE_BTN_LEFT) {
+                        if (pressed && (currentMask and UhidProtocol.MOUSE_BTN_LEFT) == 0) {
+                            a11y.beginDragAt(xPx, yPx)
+                        } else if (!pressed && (currentMask and UhidProtocol.MOUSE_BTN_LEFT) != 0) {
+                            a11y.endDragAt(xPx, yPx)
+                        }
+                    } else if (pressed) {
+                        when (buttonBit) {
+                            UhidProtocol.MOUSE_BTN_RIGHT -> a11y.performBackAction()
+                            UhidProtocol.MOUSE_BTN_MIDDLE -> a11y.performHomeAction()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun tapMouseButton(buttonBit: Int) {
+        setMouseButton(buttonBit, true)
+        scope.launch {
+            delay(55)
+            setMouseButton(buttonBit, false)
+        }
+    }
+
+    fun toggleModifier(modBit: Int) {
+        val next = _state.value.activeModifiersMask xor modBit
+        _state.update { it.copy(activeModifiersMask = next) }
+        emitKeyboardPacket(next, emptyList(), UhidPacketChannel.KEYBOARD)
+    }
+
+    fun sendKeyTap(usageCode: Int, extraModifierMask: Int = 0, displayLabel: String? = null) {
+        ensureAttached()
+        val combinedMod = _state.value.activeModifiersMask or extraModifierMask
+        val label = displayLabel ?: HidKeyCodes.usageName(usageCode)
+
+        emitKeyboardPacket(combinedMod, listOf(usageCode), UhidPacketChannel.KEYBOARD, label)
+        applyKeyToTypedBuffer(usageCode, combinedMod)
+
+        if (UhidDaemonClient.connectedDaemonMode == null) {
+            val curr = _state.value
+            RishPadAccessibilityService.current()?.performKeyUsage(
+                usageCode = usageCode,
+                modifierMask = combinedMod,
+                cursorX = curr.cursorNormX * curr.guiderWidthPx,
+                cursorY = curr.cursorNormY * curr.guiderHeightPx
+            )
+        }
+
+        scope.launch {
+            delay(45)
+            _state.update { it.copy(activeModifiersMask = 0) }
+            emitKeyboardPacket(0, emptyList(), UhidPacketChannel.KEYBOARD, "REL")
+        }
+    }
+
+    fun sendTextAsHid(text: String) {
+        if (text.isEmpty()) return
+        ensureAttached()
+        if (UhidDaemonClient.connectedDaemonMode == null) {
+            RishPadAccessibilityService.current()?.injectTextToFocusedNode(text)
+        }
+        scope.launch {
+            text.forEach { ch ->
+                val stroke = HidKeyCodes.fromChar(ch)
+                if (stroke != null) {
+                    emitKeyboardPacket(
+                        modifierMask = stroke.modifierMask,
+                        keyCodes = listOf(stroke.usageCode),
+                        channel = UhidPacketChannel.KEYBOARD,
+                        labelOverride = stroke.label
+                    )
+                    applyKeyToTypedBuffer(stroke.usageCode, stroke.modifierMask, explicitChar = ch)
+                    delay(20)
+                    emitKeyboardPacket(0, emptyList(), UhidPacketChannel.KEYBOARD, "REL")
+                    delay(12)
+                }
+            }
+        }
+    }
+
+    fun toggleSignalGenerator() {
+        if (_state.value.signalGeneratorRunning) {
+            stopSignalGenerator()
+        } else {
+            startSignalGenerator()
+        }
+    }
+
+    fun startSignalGenerator() {
+        if (simJob?.isActive == true) return
+        ensureAttached()
+        _state.update { it.copy(signalGeneratorRunning = true) }
+        simJob = scope.launch {
+            var tick = 0
+            while (isActive) {
+                val angle = tick * 0.22
+                val dx = (cos(angle) * 14.0).roundToInt()
+                val dy = (sin(angle * 2.0) * 10.0).roundToInt()
+                emitMousePacket(
+                    buttonsMask = _state.value.activeButtonsMask,
+                    dx = dx,
+                    dy = dy,
+                    wheel = if (tick % 24 == 0) 1 else 0,
+                    pan = 0,
+                    channel = UhidPacketChannel.SYNTHETIC_SIM
+                )
+                tick++
+                delay(55)
+            }
+        }
+    }
+
+    fun stopSignalGenerator() {
+        simJob?.cancel()
+        simJob = null
+        _state.update { it.copy(signalGeneratorRunning = false) }
+    }
+
+    fun emitBurstSweep() {
+        ensureAttached()
+        scope.launch {
+            for (step in 0 until 18) {
+                val angle = (step / 18.0) * 2.0 * PI
+                val dx = (cos(angle) * 18.0).roundToInt()
+                val dy = (sin(angle) * 18.0).roundToInt()
+                emitMousePacket(0, dx, dy, 0, 0, UhidPacketChannel.SYNTHETIC_SIM)
+                delay(24)
+            }
+        }
+    }
+
+    fun emitScrollBurst() {
+        ensureAttached()
+        scope.launch {
+            repeat(5) {
+                emitMousePacket(0, 0, 0, wheel = -2, pan = 0, channel = UhidPacketChannel.SYNTHETIC_SIM)
+                delay(40)
+            }
+        }
+    }
+
+    fun emitDirectUhidDelta(dx: Int, dy: Int, buttonsMask: Int = 0) {
+        ensureAttached()
+        emitMousePacket(
+            buttonsMask = buttonsMask,
+            dx = dx.coerceIn(-127, 127),
+            dy = dy.coerceIn(-127, 127),
+            wheel = 0,
+            pan = 0,
+            channel = UhidPacketChannel.SYNTHETIC_SIM
+        )
+    }
+
+    private fun ensureAttached() {
+        if (!_state.value.deviceAttached) {
+            attachVirtualDevice()
+        }
+    }
+
+    private fun emitMousePacket(
+        buttonsMask: Int,
+        dx: Int,
+        dy: Int,
+        wheel: Int,
+        pan: Int,
+        channel: UhidPacketChannel,
+        clickPulseLabel: String = ""
+    ) {
+        val report = UhidProtocol.buildMouseHidReport(buttonsMask, dx, dy, wheel, pan)
+        val uhidEvent = UhidProtocol.buildInput2Event(report)
+
+        UhidDaemonClient.sendUhidFrame(uhidEvent)
+
+        val decoded = UhidProtocol.decodeMouseInput2Event(uhidEvent) ?: return
+        val w = _state.value.guiderWidthPx.coerceAtLeast(360f)
+        val h = _state.value.guiderHeightPx.coerceAtLeast(640f)
+
+        _state.update { curr ->
+            val nextX = (curr.cursorNormX + decoded.dx / w).coerceIn(0.02f, 0.98f)
+            val nextY = (curr.cursorNormY + decoded.dy / h).coerceIn(0.02f, 0.98f)
+            val nextPulseId = if (clickPulseLabel.isNotEmpty()) clickIdGen.getAndIncrement() else curr.lastClickPulseId
+            val nextPulseLabel = if (clickPulseLabel.isNotEmpty()) clickPulseLabel else curr.lastClickLabel
+            curr.copy(
+                cursorNormX = nextX,
+                cursorNormY = nextY,
+                activeButtonsMask = decoded.buttonsMask,
+                lastMouseDx = decoded.dx,
+                lastMouseDy = decoded.dy,
+                lastWheel = decoded.wheel,
+                lastReportHex = UhidProtocol.toHex(report),
+                scrollAccumulator = curr.scrollAccumulator + decoded.wheel,
+                lastClickPulseId = nextPulseId,
+                lastClickLabel = nextPulseLabel
+            )
+        }
+
+        if (UhidDaemonClient.connectedDaemonMode == null && _state.value.overlayRunning) {
+            val curr = _state.value
+            val a11y = RishPadAccessibilityService.current()
+            if (a11y != null) {
+                if ((decoded.buttonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0 && (decoded.dx != 0 || decoded.dy != 0)) {
+                    a11y.moveDragTo(curr.cursorNormX * w, curr.cursorNormY * h)
+                }
+                if (decoded.wheel != 0 || decoded.pan != 0) {
+                    a11y.queueScrollAt(curr.cursorNormX * w, curr.cursorNormY * h, decoded.wheel, decoded.pan)
+                }
+            }
+        }
+
+        val btnDesc = buildString {
+            if (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_LEFT != 0) append("L ")
+            if (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_MIDDLE != 0) append("M ")
+            if (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_RIGHT != 0) append("R ")
+        }.trim().ifEmpty { "0" }
+
+        recordFrame(
+            eventType = UhidEventType.UHID_INPUT2,
+            channel = channel,
+            hidReport = report,
+            uhidFrame = uhidEvent,
+            summary = "MOUSE [btn=$btnDesc dX=${decoded.dx} dY=${decoded.dy} whl=${decoded.wheel}]"
+        )
+    }
+
+    private fun emitKeyboardPacket(
+        modifierMask: Int,
+        keyCodes: List<Int>,
+        channel: UhidPacketChannel,
+        labelOverride: String? = null
+    ) {
+        val report = UhidProtocol.buildKeyboardHidReport(modifierMask, keyCodes)
+        val uhidEvent = UhidProtocol.buildInput2Event(report)
+        UhidDaemonClient.sendUhidFrame(uhidEvent)
+
+        val decoded = UhidProtocol.decodeKeyboardInput2Event(uhidEvent) ?: return
+
+        val keyNames = decoded.keyCodes.joinToString("+") { HidKeyCodes.usageName(it) }.ifEmpty { "RELEASE" }
+        val modText = HidKeyCodes.modifierLabel(decoded.modifierMask)
+        val badge = labelOverride ?: if (modText == "NONE") keyNames else "$modText+$keyNames"
+
+        _state.update {
+            it.copy(
+                lastReportHex = UhidProtocol.toHex(report),
+                lastKeyLabel = badge
+            )
+        }
+
+        recordFrame(
+            eventType = UhidEventType.UHID_INPUT2,
+            channel = channel,
+            hidReport = report,
+            uhidFrame = uhidEvent,
+            summary = "KBD [mod=$modText keys=$keyNames]"
+        )
+    }
+
+    private fun applyKeyToTypedBuffer(usageCode: Int, modifierMask: Int, explicitChar: Char? = null) {
+        _state.update { curr ->
+            val updated = when {
+                usageCode == HidKeyCodes.KEY_BACKSPACE -> curr.typedBuffer.dropLast(1)
+                usageCode == HidKeyCodes.KEY_ENTER -> (curr.typedBuffer + "\n").takeLast(140)
+                usageCode == HidKeyCodes.KEY_SPACE -> (curr.typedBuffer + " ").takeLast(140)
+                usageCode == HidKeyCodes.KEY_TAB -> (curr.typedBuffer + "  ").takeLast(140)
+                explicitChar != null -> (curr.typedBuffer + explicitChar).takeLast(140)
+                usageCode in HidKeyCodes.KEY_A..HidKeyCodes.KEY_Z -> {
+                    val base = ('a' + (usageCode - HidKeyCodes.KEY_A))
+                    val shifted = (modifierMask and (HidKeyCodes.MOD_LEFT_SHIFT or HidKeyCodes.MOD_RIGHT_SHIFT)) != 0
+                    val ch = if (shifted) base.uppercaseChar() else base
+                    (curr.typedBuffer + ch).takeLast(140)
+                }
+                usageCode in HidKeyCodes.KEY_1..HidKeyCodes.KEY_9 -> {
+                    val ch = ('1' + (usageCode - HidKeyCodes.KEY_1))
+                    (curr.typedBuffer + ch).takeLast(140)
+                }
+                usageCode == HidKeyCodes.KEY_0 -> (curr.typedBuffer + '0').takeLast(140)
+                else -> (curr.typedBuffer + "[${HidKeyCodes.usageName(usageCode)}]").takeLast(140)
+            }
+            curr.copy(typedBuffer = updated)
+        }
+    }
+
+    private fun recordFrame(
+        eventType: UhidEventType,
+        channel: UhidPacketChannel,
+        hidReport: ByteArray,
+        uhidFrame: ByteArray,
+        summary: String
+    ) {
+        val record = UhidPacketRecord(
+            id = packetIdGen.getAndIncrement(),
+            timestamp = timeFormat.format(Date()),
+            eventType = eventType,
+            channel = channel,
+            reportHex = if (hidReport.isEmpty()) "--" else UhidProtocol.toHex(hidReport, 16),
+            uhidFrameHex = UhidProtocol.toHex(uhidFrame, 20),
+            decodedSummary = summary
+        )
+        _state.update { curr ->
+            curr.copy(
+                packetsSent = curr.packetsSent + 1,
+                bytesTransmitted = curr.bytesTransmitted + uhidFrame.size,
+                telemetryLog = (listOf(record) + curr.telemetryLog).take(80)
+            )
+        }
+    }
+}
