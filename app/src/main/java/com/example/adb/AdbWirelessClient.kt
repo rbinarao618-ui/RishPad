@@ -136,12 +136,7 @@ class AdbWirelessClient(private val context: Context) {
 
             val localId = 1
             val shellCmd =
-                "shell:trap '' HUP; " +
-                    "if command -v setsid >/dev/null 2>&1; then " +
-                    "setsid nohup /system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 & " +
-                    "else " +
-                    "nohup /system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 & " +
-                    "fi; sleep 1\u0000"
+                "shell:/system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon --daemon\u0000"
             writeAdbMessage(activeOut, CMD_OPEN, localId, 0, shellCmd.toByteArray(Charsets.UTF_8))
 
             val resp = readAdbMessage(activeIn)

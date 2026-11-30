@@ -14,9 +14,11 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import java.io.BufferedReader
+import java.io.File
 import java.io.FileDescriptor
 import java.io.InputStreamReader
 import java.io.PrintWriter
+import kotlin.system.exitProcess
 import java.lang.reflect.Method
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -71,6 +73,11 @@ object UhidKernelDaemon {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        if (args.any { it == "--daemon" }) {
+            launchDetachedDaemonAndWait(args)
+            return
+        }
+
         // Detach from controlling terminal/PTY if not already session leader
         runCatching { Os.setsid() }
 
@@ -124,6 +131,95 @@ object UhidKernelDaemon {
         // Pump main Looper so InputManagerGlobal / Binder callbacks never stall
         runCatching { Looper.loop() }
         cleanup()
+    }
+
+    private fun launchDetachedDaemonAndWait(args: Array<String>) {
+        val apkPath = args.firstOrNull { it.startsWith("--apk=") }?.removePrefix("--apk=")
+            ?: System.getProperty("java.class.path")?.takeIf { it.isNotBlank() }
+            ?: System.getenv("CLASSPATH")?.takeIf { it.isNotBlank() }
+        if (apkPath.isNullOrBlank()) {
+            System.err.println("Missing java.class.path / CLASSPATH for RishPad APK")
+            exitProcess(2)
+        }
+
+        requestExistingDaemonQuit()
+
+        val logFile = resolveWritableLogFile()
+        val hasSetsid = listOf("/system/bin/setsid", "/system/xbin/setsid").any { File(it).canExecute() }
+        val hasNohup = listOf("/system/bin/nohup", "/system/xbin/nohup").any { File(it).canExecute() }
+
+        val execPrefix = when {
+            hasSetsid -> "trap '' HUP; exec setsid"
+            hasNohup -> "exec nohup"
+            else -> "trap '' HUP; exec"
+        }
+        val innerCmd =
+            "$execPrefix /system/bin/app_process -Djava.class.path=\"$apkPath\" /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon"
+
+        val child = try {
+            ProcessBuilder("/system/bin/sh", "-c", innerCmd).apply {
+                environment()["CLASSPATH"] = apkPath
+                redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
+                redirectOutput(ProcessBuilder.Redirect.to(logFile))
+                redirectErrorStream(true)
+            }.start()
+        } catch (t: Throwable) {
+            System.err.println("Failed to spawn detached UHID daemon: ${t.message}")
+            exitProcess(1)
+        }
+
+        val deadline = System.currentTimeMillis() + 3000L
+        while (System.currentTimeMillis() < deadline) {
+            val status = probeLocalDaemon()
+            if (status != null) {
+                println("OK: RishPad UHID Daemon active ($status)")
+                exitProcess(0)
+            }
+            val exitCode = runCatching { child.exitValue() }.getOrNull()
+            if (exitCode != null && exitCode != 0) {
+                val tail = runCatching {
+                    if (logFile.absolutePath != "/dev/null" && logFile.canRead()) {
+                        logFile.readText().trim()
+                    } else {
+                        ""
+                    }
+                }.getOrDefault("")
+                val sigHint = if (exitCode == 137) " (SIGKILL / Killed)" else ""
+                System.err.println("Daemon exited code=$exitCode$sigHint uid=${Os.getuid()}: $tail")
+                exitProcess(exitCode)
+            }
+            Thread.sleep(150)
+        }
+
+        val tail = runCatching {
+            if (logFile.absolutePath != "/dev/null" && logFile.canRead()) logFile.readText().trim() else ""
+        }.getOrDefault("")
+        System.err.println("Timed out waiting for daemon on 127.0.0.1:$PORT. $tail")
+        exitProcess(1)
+    }
+
+    private fun resolveWritableLogFile(): File {
+        val primary = File("/data/local/tmp/rishpad_uhid.log")
+        val ok = runCatching {
+            primary.parentFile?.mkdirs()
+            primary.writeText("")
+            true
+        }.getOrDefault(false)
+        return if (ok) primary else File("/dev/null")
+    }
+
+    private fun probeLocalDaemon(): String? {
+        return runCatching {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("127.0.0.1", PORT), 200)
+                sock.soTimeout = 300
+                val r = BufferedReader(InputStreamReader(sock.getInputStream()))
+                val w = PrintWriter(sock.getOutputStream(), true)
+                r.readLine()
+                w.println("PING")
+                r.readLine()?.takeIf { it.contains("MODE:") }
+            }
+        }.getOrNull()
     }
 
     private fun requestExistingDaemonQuit() {

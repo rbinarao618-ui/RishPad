@@ -113,7 +113,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun getAdbStartCommand(): String {
         val apkPath = getApplication<Application>().applicationInfo.sourceDir
-        return "adb shell \"setsid nohup /system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/data/local/tmp/rishpad_uhid.log 2>&1 &\""
+        return "adb shell /system/bin/app_process -Djava.class.path=$apkPath /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon --daemon"
     }
 
     fun selectTab(tab: AppTab) {
