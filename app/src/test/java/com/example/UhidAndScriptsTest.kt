@@ -170,10 +170,33 @@ class UhidAndScriptsTest {
     }
 
     @Test
+    fun `hkdf sha256 matches rfc 5869 test case 1 and point negation inverts addition`() {
+        val ikm = ByteArray(22) { 0x0b }
+        val salt = byteArrayOf(
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c
+        )
+        val info = byteArrayOf(
+            0xf0.toByte(), 0xf1.toByte(), 0xf2.toByte(), 0xf3.toByte(), 0xf4.toByte(),
+            0xf5.toByte(), 0xf6.toByte(), 0xf7.toByte(), 0xf8.toByte(), 0xf9.toByte()
+        )
+        val okm = Spake25519.hkdfSha256(ikm, salt, info, 42)
+        val expectedHex =
+            "3cb25f25faacd57a90434f64d0362f2a" +
+                "2d2d0a90cf1a5a4c5db02d56ecc4c5bf" +
+                "34007208d5b887185865"
+        assertEquals(expectedHex, okm.joinToString("") { "%02x".format(it) })
+
+        val negM = Spake25519.negatePoint(Spake25519.POINT_M)
+        assertTrue(Spake25519.add(Spake25519.POINT_M, negM).isIdentity)
+    }
+
+    @Test
     fun `wireless debugging support reflects wifi feature on android 11 plus`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         Shadows.shadowOf(context.packageManager)
             .setSystemFeature(PackageManager.FEATURE_WIFI, true)
         assertTrue(WirelessDebuggingManager.isSupported(context))
+        assertNotNull(AdbKeyManager(context).createTls13SslContext())
     }
 }

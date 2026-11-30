@@ -2,15 +2,20 @@ package com.example.adb
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.ssl.SSLSockets
+import android.os.Build
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.interfaces.RSAPublicKey
 import javax.net.ssl.SSLSocket
+import org.conscrypt.Conscrypt
 
 sealed class AdbOpResult {
     data class Success(val message: String) : AdbOpResult()
@@ -18,8 +23,8 @@ sealed class AdbOpResult {
 }
 
 /**
- * Pure-Kotlin Android 11+ Wireless Debugging ADB-over-TLS Pairing (`_adb-tls-pairing._tcp.`)
- * and ADB-over-TLS Shell (`_adb-tls-connect._tcp.`) client.
+ * Pure-Kotlin Android 11+ Wireless Debugging ADB-over-TLS Pairing (`_adb-tls-pairing._tcp`)
+ * and ADB-over-TLS Shell (`_adb-tls-connect._tcp`) client.
  */
 class AdbWirelessClient(private val context: Context) {
 
@@ -36,18 +41,17 @@ class AdbWirelessClient(private val context: Context) {
             val rsaPub = identity.keyPair.public as RSAPublicKey
             val sslCtx = keyManager.createTls13SslContext()
 
-            val rawSock = Socket()
-            rawSock.connect(InetSocketAddress(host, port), 5000)
+            val (connectedHost, rawSock) = connectWithFallbackHosts(host, port, 5000)
             rawSock.soTimeout = 10000
 
-            val sslSocket = sslCtx.socketFactory.createSocket(rawSock, host, port, true) as SSLSocket
+            val sslSocket = sslCtx.socketFactory.createSocket(rawSock, connectedHost, port, true) as SSLSocket
             sslSocket.enabledProtocols = arrayOf("TLSv1.3")
             sslSocket.useClientMode = true
             sslSocket.startHandshake()
 
             val ekm = exportAdbKeyingMaterial(sslSocket)
                 ?: return AdbOpResult.Failure(
-                    "TLS keying material export unavailable on this ROM; use 'adb pair' or On-Device Input"
+                    "TLS keying material export unavailable on this device"
                 )
 
             val password = code.toByteArray(Charsets.UTF_8) + ekm
@@ -83,12 +87,12 @@ class AdbWirelessClient(private val context: Context) {
 
             val serverPeerResp = readPairingPacket(inp)
             if (serverPeerResp.first != PACKET_TYPE_PEER_INFO) {
-                return AdbOpResult.Failure("Server rejected pairing PeerInfo")
+                return AdbOpResult.Failure("Pairing code rejected by device (PeerInfo mismatch)")
             }
             Spake25519.aesGcmDecrypt(aesKey, 0L, serverPeerResp.second)
 
             runCatching { sslSocket.close() }
-            AdbOpResult.Success("Paired with $host:$port")
+            AdbOpResult.Success("Paired with $connectedHost:$port")
         } catch (t: Throwable) {
             AdbOpResult.Failure("Pairing failed: ${t.message ?: t.javaClass.simpleName}")
         }
@@ -97,8 +101,7 @@ class AdbWirelessClient(private val context: Context) {
     fun connectAndStartUhidDaemon(host: String, port: Int, apkPath: String): AdbOpResult {
         return try {
             val sslCtx = keyManager.createTls13SslContext()
-            val rawSock = Socket()
-            rawSock.connect(InetSocketAddress(host, port), 5000)
+            val (connectedHost, rawSock) = connectWithFallbackHosts(host, port, 5000)
             rawSock.soTimeout = 8000
 
             val rawOut = DataOutputStream(rawSock.outputStream)
@@ -115,7 +118,7 @@ class AdbWirelessClient(private val context: Context) {
 
             if (first.command == CMD_STLS) {
                 writeAdbMessage(rawOut, CMD_STLS, A_STLS_VERSION, 0, ByteArray(0))
-                val tlsSock = sslCtx.socketFactory.createSocket(rawSock, host, port, true) as SSLSocket
+                val tlsSock = sslCtx.socketFactory.createSocket(rawSock, connectedHost, port, true) as SSLSocket
                 tlsSock.enabledProtocols = arrayOf("TLSv1.3")
                 tlsSock.useClientMode = true
                 tlsSock.startHandshake()
@@ -132,26 +135,85 @@ class AdbWirelessClient(private val context: Context) {
             }
 
             val localId = 1
-            val shellCmd = "shell:CLASSPATH=$apkPath /system/bin/app_process /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon >/dev/null 2>&1 &\u0000"
+            val shellCmd =
+                "shell:(CLASSPATH=$apkPath nohup /system/bin/app_process /system/bin --nice-name=rishpad_uhid com.example.uhid.UhidKernelDaemon </dev/null >/dev/null 2>&1 &); sleep 0.3\u0000"
             writeAdbMessage(activeOut, CMD_OPEN, localId, 0, shellCmd.toByteArray(Charsets.UTF_8))
 
-            // Wait for OKAY or WRTE from adbd
             val resp = readAdbMessage(activeIn)
             if (resp.command != CMD_OKAY && resp.command != CMD_WRTE) {
                 return AdbOpResult.Failure("Daemon launch rejected (cmd=0x%08X)".format(resp.command))
             }
 
+            runCatching { Thread.sleep(350) }
             runCatching { closeSocket.close() }
-            AdbOpResult.Success("Launched UhidKernelDaemon via Wireless Debugging ($host:$port)")
+            AdbOpResult.Success("Launched UhidKernelDaemon via Wireless Debugging ($connectedHost:$port)")
         } catch (t: Throwable) {
             AdbOpResult.Failure("Wireless ADB connect failed: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
+    private fun connectWithFallbackHosts(primaryHost: String, port: Int, timeoutMs: Int): Pair<String, Socket> {
+        val candidates = linkedSetOf(primaryHost, "127.0.0.1")
+        findLocalWifiIpv4()?.let { candidates.add(it) }
+
+        var lastError: Throwable? = null
+        for (candidate in candidates) {
+            val sock = Socket()
+            try {
+                sock.connect(InetSocketAddress(candidate, port), timeoutMs)
+                return candidate to sock
+            } catch (t: Throwable) {
+                lastError = t
+                runCatching { sock.close() }
+            }
+        }
+        throw lastError ?: IllegalStateException("Unable to reach $primaryHost:$port")
+    }
+
+    private fun findLocalWifiIpv4(): String? {
+        return runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        return addr.hostAddress
+                    }
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
     @SuppressLint("PrivateApi")
     private fun exportAdbKeyingMaterial(sslSocket: SSLSocket): ByteArray? {
-        // Attempt Conscrypt.exportKeyingMaterial(SSLSocket, "adb-label", null, 64)
-        val fromConscrypt = runCatching {
+        // 1. Public bundled org.conscrypt.Conscrypt API (zero hidden API issues on Android 11-16+)
+        val fromBundledConscrypt = runCatching {
+            if (Conscrypt.isConscrypt(sslSocket)) {
+                Conscrypt.exportKeyingMaterial(sslSocket, "adb-label", null, 64)
+            } else {
+                null
+            }
+        }.getOrNull()
+        if (fromBundledConscrypt != null && fromBundledConscrypt.size == 64) {
+            return fromBundledConscrypt
+        }
+
+        // 2. Official Android 12+ (API 31+) public SDK SSLSockets.exportKeyingMaterial
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val fromPlatformApi = runCatching {
+                SSLSockets.exportKeyingMaterial(sslSocket, "adb-label", null, 64)
+            }.getOrNull()
+            if (fromPlatformApi != null && fromPlatformApi.size == 64) {
+                return fromPlatformApi
+            }
+        }
+
+        // 3. Fallback reflection for legacy OEM ROMs
+        return runCatching {
             val cls = Class.forName("com.android.org.conscrypt.Conscrypt")
             val m = cls.getDeclaredMethod(
                 "exportKeyingMaterial",
@@ -162,23 +224,12 @@ class AdbWirelessClient(private val context: Context) {
             )
             m.isAccessible = true
             m.invoke(null, sslSocket, "adb-label", null, 64) as? ByteArray
-        }.getOrNull()
-        if (fromConscrypt != null && fromConscrypt.size == 64) return fromConscrypt
-
-        return runCatching {
-            val m = sslSocket.javaClass.getMethod(
-                "exportKeyingMaterial",
-                String::class.java,
-                ByteArray::class.java,
-                Int::class.javaPrimitiveType
-            )
-            m.invoke(sslSocket, "adb-label", null, 64) as? ByteArray
-        }.getOrNull()
+        }.getOrNull()?.takeIf { it.size == 64 }
     }
 
     private fun writePairingPacket(out: DataOutputStream, type: Byte, payload: ByteArray) {
         val header = ByteBuffer.allocate(6).order(ByteOrder.BIG_ENDIAN)
-        header.put(1.toByte()) // kPairingPacketVersion = 1
+        header.put(1.toByte()) // kCurrentKeyHeaderVersion = 1
         header.put(type)
         header.putInt(payload.size)
         out.write(header.array())

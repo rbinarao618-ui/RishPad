@@ -315,7 +315,7 @@ fun WirelessDebuggingCard(
                     Text(
                         text = "1. Tap Pair Device (keeps a live notification bar active)\n" +
                             "2. Open Wireless debugging → Pair device with pairing code\n" +
-                            "3. Type the 6-digit code in the notification or enter below:",
+                            "3. Keep that dialog open: pull down the notification shade to type the 6-digit code (or use split-screen below):",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )

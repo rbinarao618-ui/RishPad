@@ -116,7 +116,15 @@ class AdbKeyManager(private val context: Context) {
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         }
 
-        return SSLContext.getInstance("TLSv1.3").apply {
+        val ctx = runCatching {
+            val provider = org.conscrypt.Conscrypt.newProviderBuilder()
+                .provideTrustManager(true)
+                .build()
+            SSLContext.getInstance("TLSv1.3", provider)
+        }.getOrElse {
+            SSLContext.getInstance("TLSv1.3")
+        }
+        return ctx.apply {
             init(arrayOf<KeyManager>(keyManager), arrayOf<TrustManager>(trustAll), SecureRandom())
         }
     }

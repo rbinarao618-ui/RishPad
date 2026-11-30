@@ -1,29 +1,32 @@
 package com.example.adb
 
-import java.io.ByteArrayOutputStream
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Pure-Kotlin BoringSSL-compatible SPAKE2 over Ed25519 + AES-128-GCM for
- * Android 11+ Wireless Debugging pairing (`_adb-tls-pairing._tcp.`).
+ * Pure-Kotlin BoringSSL-compatible SPAKE2 over Ed25519 (`spake25519.cc`) +
+ * AOSP `pairing_auth.cpp` HKDF-SHA256 + AES-128-GCM for Android 11+ Wireless Debugging.
  */
 object Spake25519 {
 
     private val P = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
-    private val L = BigInteger.valueOf(2).pow(252)
+    val ORDER_L: BigInteger = BigInteger.valueOf(2).pow(252)
         .add(BigInteger("27742317777372353535851937790883648493"))
     private val D = BigInteger("-121665").multiply(BigInteger("121666").modInverse(P)).mod(P)
     private val SQRT_M1 = BigInteger.valueOf(2).modPow(P.subtract(BigInteger.ONE).shiftRight(2), P)
 
     private val BX = BigInteger("15112221349535400772501151409588531511454012693041857206046113283949847762202")
     private val BY = BigInteger("46316835694926478169428394003475163141307993866256225615783033603165251855960")
+
+    private val PAIRING_AUTH_HKDF_INFO =
+        "adb pairing_auth aes-128-gcm key".toByteArray(Charsets.US_ASCII)
 
     data class Point(val x: BigInteger, val y: BigInteger) {
         val isIdentity: Boolean get() = x == BigInteger.ZERO && y == BigInteger.ONE
@@ -45,37 +48,44 @@ object Spake25519 {
         private val theirName: ByteArray,
         password: ByteArray
     ) {
-        private val passwordScalar: BigInteger
-        private val passwordScalarBytes: ByteArray
+        private val passwordHash: ByteArray
+        private val passwordMaskScalar: BigInteger
         private val secretScalar: BigInteger
         private val myPoint: Point
         private val myPointBytes: ByteArray
 
         init {
-            // BoringSSL SPAKE2 derives password scalar as SHA-512(password) mod L
-            val pwHash = MessageDigest.getInstance("SHA-512").digest(password)
-            passwordScalar = fromLittleEndian(pwHash).mod(L)
-            passwordScalarBytes = toLittleEndian32(passwordScalar)
+            // BoringSSL SPAKE2:
+            //   password_hash = SHA-512(password) (64 bytes, kept for transcript)
+            //   password_scalar = sc_reduce(password_hash) -> pw mod L
+            //   left_shift_3(password_scalar) -> 8 * (pw mod L) to clear Ed25519 cofactor
+            passwordHash = MessageDigest.getInstance("SHA-512").digest(password)
+            val passwordScalar = fromLittleEndian(passwordHash).mod(ORDER_L)
+            passwordMaskScalar = passwordScalar.shiftLeft(3)
 
             val rand = ByteArray(64).also { SecureRandom().nextBytes(it) }
-            secretScalar = fromLittleEndian(rand).mod(L)
+            secretScalar = fromLittleEndian(rand).mod(ORDER_L)
 
             val blind = if (isClient) POINT_M else POINT_N
-            myPoint = add(scalarMult(BASE, secretScalar), scalarMult(blind, passwordScalar))
+            myPoint = add(scalarMult(BASE, secretScalar), scalarMult(blind, passwordMaskScalar))
             myPointBytes = encodePoint(myPoint)
         }
 
         fun generateMessage(): ByteArray = myPointBytes
 
         /**
-         * Completes SPAKE2 key agreement and returns the 16-byte AES-128-GCM session key.
+         * Completes BoringSSL SPAKE2 key agreement (64-byte transcript digest) and derives
+         * the 16-byte AES-128-GCM key via HKDF-SHA256 matching AOSP `pairing_auth.cpp`.
          */
         fun processMessage(theirMessage: ByteArray): ByteArray {
             require(theirMessage.size == 32) { "Expected 32-byte SPAKE2 Ed25519 message" }
             val theirPoint = decodePoint(theirMessage)
             val unblind = if (isClient) POINT_N else POINT_M
-            val negPw = L.subtract(passwordScalar).mod(L)
-            val diff = add(theirPoint, scalarMult(unblind, negPw))
+
+            // Unmask: theirPoint - (8 * passwordScalar) * unblind
+            val maskPoint = scalarMult(unblind, passwordMaskScalar)
+            val diff = add(theirPoint, negatePoint(maskPoint))
+
             val kPoint = scalarMult(diff, secretScalar)
             val kBytes = encodePoint(kPoint)
 
@@ -85,18 +95,24 @@ object Spake25519 {
                 Quad(theirName, myName, theirMessage, myPointBytes)
             }
 
-            // BoringSSL SPAKE2 transcript hash using SHA-512
-            val transcript = MessageDigest.getInstance("SHA-512").apply {
+            // BoringSSL SPAKE2 transcript hash: SHA-512 over length-prefixed fields including
+            // the 64-byte password_hash (`ctx->password_hash`).
+            val spake2Key64 = MessageDigest.getInstance("SHA-512").apply {
                 updateLenPrefixed(this, aliceName)
                 updateLenPrefixed(this, bobName)
                 updateLenPrefixed(this, aliceMsg)
                 updateLenPrefixed(this, bobMsg)
                 updateLenPrefixed(this, kBytes)
-                updateLenPrefixed(this, passwordScalarBytes)
+                updateLenPrefixed(this, passwordHash)
             }.digest()
 
-            // First 16 bytes -> AES-128-GCM key (matching AOSP adb/pairing_auth/aes_128_gcm.cpp)
-            return transcript.copyOfRange(0, 16)
+            // AOSP `pairing_auth.cpp`: HKDF-SHA256(ikm=spake2Key64, salt=empty, info="adb pairing_auth aes-128-gcm key", 16)
+            return hkdfSha256(
+                ikm = spake2Key64,
+                salt = ByteArray(0),
+                info = PAIRING_AUTH_HKDF_INFO,
+                length = 16
+            )
         }
 
         private fun updateLenPrefixed(md: MessageDigest, data: ByteArray) {
@@ -111,6 +127,38 @@ object Spake25519 {
             val aMsg: ByteArray,
             val bMsg: ByteArray
         )
+    }
+
+    fun hkdfSha256(
+        ikm: ByteArray,
+        salt: ByteArray,
+        info: ByteArray,
+        length: Int
+    ): ByteArray {
+        val actualSalt = if (salt.isEmpty()) ByteArray(32) else salt
+        val extractMac = Mac.getInstance("HmacSHA256").apply {
+            init(SecretKeySpec(actualSalt, "HmacSHA256"))
+        }
+        val prk = extractMac.doFinal(ikm)
+
+        val out = ByteArray(length)
+        var t = ByteArray(0)
+        var offset = 0
+        var counter = 1
+        while (offset < length) {
+            val expandMac = Mac.getInstance("HmacSHA256").apply {
+                init(SecretKeySpec(prk, "HmacSHA256"))
+            }
+            expandMac.update(t)
+            expandMac.update(info)
+            expandMac.update(counter.toByte())
+            t = expandMac.doFinal()
+            val copyLen = minOf(t.size, length - offset)
+            System.arraycopy(t, 0, out, offset, copyLen)
+            offset += copyLen
+            counter++
+        }
+        return out
     }
 
     fun aesGcmEncrypt(key16: ByteArray, seqNum: Long, plaintext: ByteArray): ByteArray {
@@ -131,6 +179,10 @@ object Spake25519 {
         return ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putLong(seq).array()
     }
 
+    fun negatePoint(pt: Point): Point {
+        return Point(if (pt.x == BigInteger.ZERO) BigInteger.ZERO else P.subtract(pt.x).mod(P), pt.y)
+    }
+
     fun add(a: Point, b: Point): Point {
         val x1x2 = a.x.multiply(b.x).mod(P)
         val y1y2 = a.y.multiply(b.y).mod(P)
@@ -140,7 +192,7 @@ object Spake25519 {
 
         val xNum = x1y2.add(y1x2).mod(P)
         val xDen = BigInteger.ONE.add(dxxyy).mod(P)
-        val yNum = y1y2.add(x1x2).mod(P) // -(-x1x2) because a = -1
+        val yNum = y1y2.add(x1x2).mod(P)
         val yDen = BigInteger.ONE.subtract(dxxyy).mod(P)
 
         return Point(
@@ -152,7 +204,7 @@ object Spake25519 {
     fun scalarMult(point: Point, scalar: BigInteger): Point {
         var result = IDENTITY
         var temp = point
-        var k = scalar.mod(L)
+        var k = scalar
         while (k > BigInteger.ZERO) {
             if (k.testBit(0)) {
                 result = add(result, temp)
@@ -178,7 +230,6 @@ object Spake25519 {
         copy[31] = (copy[31].toInt() and 0x7F).toByte()
         val y = fromLittleEndian(copy).mod(P)
 
-        // x^2 = (y^2 - 1) / (d*y^2 + 1) mod P
         val y2 = y.multiply(y).mod(P)
         val u = y2.subtract(BigInteger.ONE).mod(P)
         val v = D.multiply(y2).add(BigInteger.ONE).mod(P)

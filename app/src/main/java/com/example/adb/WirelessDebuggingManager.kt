@@ -17,7 +17,11 @@ import com.example.MainActivity
 import com.example.R
 import com.example.uhid.UhidBusEngine
 import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,7 +54,7 @@ data class WirelessDebuggingState(
 )
 
 /**
- * Manages Shizuku-style Wireless Debugging discovery (`_adb-tls-pairing._tcp.` & `_adb-tls-connect._tcp.`)
+ * Manages Shizuku-style Wireless Debugging discovery (`_adb-tls-pairing._tcp` & `_adb-tls-connect._tcp`)
  * and interactive RemoteInput notification pairing on Android 11+ (API 30+).
  */
 object WirelessDebuggingManager {
@@ -60,8 +64,8 @@ object WirelessDebuggingManager {
     const val ACTION_PAIRING_REPLY = "com.example.adb.ACTION_PAIRING_REPLY"
     const val ACTION_PAIRING_STOP = "com.example.adb.ACTION_PAIRING_STOP"
 
-    private const val SERVICE_TYPE_PAIRING = "_adb-tls-pairing._tcp."
-    private const val SERVICE_TYPE_CONNECT = "_adb-tls-connect._tcp."
+    private const val SERVICE_TYPE_PAIRING = "_adb-tls-pairing._tcp"
+    private const val SERVICE_TYPE_CONNECT = "_adb-tls-connect._tcp"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(WirelessDebuggingState())
@@ -71,6 +75,15 @@ object WirelessDebuggingManager {
     private var pairingDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var connectDiscoveryListener: NsdManager.DiscoveryListener? = null
     private val registeredServiceCallbacks = mutableListOf<Any>()
+
+    private data class PendingResolve(
+        val mgr: NsdManager,
+        val info: NsdServiceInfo,
+        val onResolved: (NsdServiceInfo) -> Unit
+    )
+
+    private val resolveQueue = ConcurrentLinkedQueue<PendingResolve>()
+    private val isResolvingLegacy = AtomicBoolean(false)
 
     fun isSupported(context: Context): Boolean {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
@@ -125,7 +138,7 @@ object WirelessDebuggingManager {
         }
 
         val appCtx = context.applicationContext
-        stopDiscoveryOnly(appCtx)
+        stopDiscoveryOnly()
 
         _state.update {
             it.copy(
@@ -148,7 +161,7 @@ object WirelessDebuggingManager {
 
     fun stopPairingSession(context: Context) {
         val appCtx = context.applicationContext
-        stopDiscoveryOnly(appCtx)
+        stopDiscoveryOnly()
         val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIFICATION_ID)
         _state.update {
@@ -159,7 +172,12 @@ object WirelessDebuggingManager {
         }
     }
 
-    fun submitPairingCode(context: Context, rawCode: String, overridePort: Int? = null) {
+    fun submitPairingCode(
+        context: Context,
+        rawCode: String,
+        overridePort: Int? = null,
+        onComplete: (() -> Unit)? = null
+    ) {
         val appCtx = context.applicationContext
         val code = rawCode.trim()
         val host = _state.value.pairingHost ?: "127.0.0.1"
@@ -178,82 +196,87 @@ object WirelessDebuggingManager {
                 text = "Tap 'Pair device with pairing code' in Wireless debugging first",
                 enableReplyInput = true
             )
+            onComplete?.invoke()
             return
         }
 
         scope.launch {
-            _state.update {
-                it.copy(
-                    stage = WirelessPairingStage.PAIRING,
-                    statusMessage = "Pairing with $host:$port…"
-                )
-            }
-            postPairingNotification(
-                appCtx,
-                title = "Pairing with Wireless Debugging…",
-                text = "Authenticating TLS 1.3 + SPAKE2 on $host:$port",
-                enableReplyInput = false
-            )
-
-            val client = AdbWirelessClient(appCtx)
-            when (val pairRes = client.pair(host, port, code)) {
-                is AdbOpResult.Failure -> {
-                    _state.update {
-                        it.copy(
-                            stage = WirelessPairingStage.ERROR,
-                            statusMessage = pairRes.error
-                        )
-                    }
-                    postPairingNotification(
-                        appCtx,
-                        title = "Pairing failed",
-                        text = pairRes.error,
-                        enableReplyInput = true
+            try {
+                _state.update {
+                    it.copy(
+                        stage = WirelessPairingStage.PAIRING,
+                        statusMessage = "Pairing with $host:$port…"
                     )
                 }
+                postPairingNotification(
+                    appCtx,
+                    title = "Pairing with Wireless Debugging…",
+                    text = "Authenticating TLS 1.3 + SPAKE2 on $host:$port",
+                    enableReplyInput = false
+                )
 
-                is AdbOpResult.Success -> {
-                    _state.update {
-                        it.copy(
-                            stage = WirelessPairingStage.CONNECTING,
-                            statusMessage = "Paired! Connecting to Wireless ADB…"
-                        )
-                    }
-                    postPairingNotification(
-                        appCtx,
-                        title = "Paired successfully!",
-                        text = "Connecting to Wireless Debugging service to start UHID bridge…",
-                        enableReplyInput = false
-                    )
-
-                    // Wait briefly if _adb-tls-connect._tcp. hasn't finished resolving yet
-                    var cHost = _state.value.connectHost
-                    var cPort = _state.value.connectPort
-                    var attempts = 0
-                    while ((cHost == null || cPort == null) && attempts < 10) {
-                        delay(300)
-                        cHost = _state.value.connectHost
-                        cPort = _state.value.connectPort
-                        attempts++
-                    }
-
-                    if (cHost != null && cPort != null) {
-                        connectAndStartDaemonInternal(appCtx, cHost, cPort)
-                    } else {
+                val client = AdbWirelessClient(appCtx)
+                when (val pairRes = client.pair(host, port, code)) {
+                    is AdbOpResult.Failure -> {
                         _state.update {
                             it.copy(
-                                stage = WirelessPairingStage.CONNECTED,
-                                statusMessage = "Paired! Now enable Wireless Debugging & tap Connect"
+                                stage = WirelessPairingStage.ERROR,
+                                statusMessage = pairRes.error
                             )
                         }
                         postPairingNotification(
                             appCtx,
-                            title = "Paired with Wireless Debugging",
-                            text = "Make sure Wireless Debugging toggle is ON, then tap Connect in RishPad",
-                            enableReplyInput = false
+                            title = "Pairing failed",
+                            text = pairRes.error,
+                            enableReplyInput = true
                         )
                     }
+
+                    is AdbOpResult.Success -> {
+                        _state.update {
+                            it.copy(
+                                stage = WirelessPairingStage.CONNECTING,
+                                statusMessage = "Paired! Connecting to Wireless ADB…"
+                            )
+                        }
+                        postPairingNotification(
+                            appCtx,
+                            title = "Paired successfully!",
+                            text = "Connecting to Wireless Debugging service to start UHID bridge…",
+                            enableReplyInput = false
+                        )
+
+                        ensureConnectDiscovery(appCtx)
+                        var cHost = _state.value.connectHost
+                        var cPort = _state.value.connectPort
+                        var attempts = 0
+                        while ((cHost == null || cPort == null) && attempts < 14) {
+                            delay(300)
+                            cHost = _state.value.connectHost
+                            cPort = _state.value.connectPort
+                            attempts++
+                        }
+
+                        if (cHost != null && cPort != null) {
+                            connectAndStartDaemonInternal(appCtx, cHost, cPort)
+                        } else {
+                            _state.update {
+                                it.copy(
+                                    stage = WirelessPairingStage.CONNECTED,
+                                    statusMessage = "Paired! Enable Wireless Debugging & tap Connect"
+                                )
+                            }
+                            postPairingNotification(
+                                appCtx,
+                                title = "Paired with Wireless Debugging",
+                                text = "Make sure Wireless Debugging toggle is ON, then tap Connect in RishPad",
+                                enableReplyInput = false
+                            )
+                        }
+                    }
                 }
+            } finally {
+                onComplete?.invoke()
             }
         }
     }
@@ -263,10 +286,11 @@ object WirelessDebuggingManager {
         val host = _state.value.connectHost ?: "127.0.0.1"
         val port = overridePort ?: _state.value.connectPort
         if (port == null || port <= 0) {
+            ensureConnectDiscovery(appCtx)
             _state.update {
                 it.copy(
                     stage = WirelessPairingStage.ERROR,
-                    statusMessage = "Wireless Debugging connect port not discovered yet — toggle Wireless Debugging ON"
+                    statusMessage = "Wireless Debugging port not discovered yet — toggle Wireless Debugging ON or enter port"
                 )
             }
             return
@@ -302,7 +326,7 @@ object WirelessDebuggingManager {
                     text = "UHID / InputManager mouse & keyboard daemon is active",
                     enableReplyInput = false
                 )
-                stopDiscoveryOnly(context)
+                stopDiscoveryOnly()
             }
 
             is AdbOpResult.Failure -> {
@@ -348,7 +372,7 @@ object WirelessDebuggingManager {
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 resolveServiceCompat(mgr, serviceInfo) { resolved ->
-                    val host = extractHostAddress(resolved) ?: return@resolveServiceCompat
+                    val host = extractPreferredLocalHostAddress(resolved) ?: return@resolveServiceCompat
                     val port = resolved.port
                     if (port <= 0) return@resolveServiceCompat
 
@@ -358,7 +382,7 @@ object WirelessDebuggingManager {
                                 stage = WirelessPairingStage.SERVICE_FOUND,
                                 pairingHost = host,
                                 pairingPort = port,
-                                statusMessage = "Pairing service found at $host:$port — enter 6-digit code"
+                                statusMessage = "Pairing service found at $host:$port — enter 6-digit code in notification"
                             )
                         }
                         postPairingNotification(
@@ -379,7 +403,17 @@ object WirelessDebuggingManager {
                 }
             }
 
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                if (isPairing) {
+                    _state.update { curr ->
+                        if (curr.stage == WirelessPairingStage.SERVICE_FOUND) {
+                            curr.copy(pairingPort = null)
+                        } else {
+                            curr
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -391,13 +425,43 @@ object WirelessDebuggingManager {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             resolveServiceApi34(mgr, serviceInfo, onResolved)
         } else {
-            @Suppress("DEPRECATION")
-            mgr.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                override fun onResolveFailed(si: NsdServiceInfo?, errorCode: Int) = Unit
+            resolveQueue.add(PendingResolve(mgr, serviceInfo, onResolved))
+            drainLegacyResolveQueue()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun drainLegacyResolveQueue() {
+        if (!isResolvingLegacy.compareAndSet(false, true)) return
+        val next = resolveQueue.poll()
+        if (next == null) {
+            isResolvingLegacy.set(false)
+            return
+        }
+        runCatching {
+            next.mgr.resolveService(next.info, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(si: NsdServiceInfo?, errorCode: Int) {
+                    isResolvingLegacy.set(false)
+                    if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE) {
+                        scope.launch {
+                            delay(150)
+                            resolveQueue.add(next)
+                            drainLegacyResolveQueue()
+                        }
+                    } else {
+                        drainLegacyResolveQueue()
+                    }
+                }
+
                 override fun onServiceResolved(si: NsdServiceInfo) {
-                    onResolved(si)
+                    isResolvingLegacy.set(false)
+                    next.onResolved(si)
+                    drainLegacyResolveQueue()
                 }
             })
+        }.onFailure {
+            isResolvingLegacy.set(false)
+            drainLegacyResolveQueue()
         }
     }
 
@@ -421,17 +485,39 @@ object WirelessDebuggingManager {
         }
     }
 
-    private fun extractHostAddress(info: NsdServiceInfo): String? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val addrs = info.hostAddresses
-            val v4 = addrs.firstOrNull { it is Inet4Address } ?: addrs.firstOrNull()
-            if (v4 != null) return v4.hostAddress
+    private fun extractPreferredLocalHostAddress(info: NsdServiceInfo): String? {
+        val addrs: List<InetAddress> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            info.hostAddresses
+        } else {
+            @Suppress("DEPRECATION")
+            listOfNotNull(info.host)
         }
-        @Suppress("DEPRECATION")
-        return info.host?.hostAddress
+        if (addrs.isEmpty()) return null
+
+        val localIps = getLocalDeviceAddresses()
+        val matchingLocalV4 = addrs.firstOrNull { addr ->
+            addr is Inet4Address && (addr.isLoopbackAddress || addr.hostAddress in localIps)
+        }
+        val anyV4 = addrs.firstOrNull { it is Inet4Address }
+        return (matchingLocalV4 ?: anyV4 ?: addrs.first()).hostAddress
     }
 
-    private fun stopDiscoveryOnly(context: Context) {
+    private fun getLocalDeviceAddresses(): Set<String> {
+        val out = mutableSetOf("127.0.0.1")
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return out
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    addrs.nextElement().hostAddress?.let { out.add(it) }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun stopDiscoveryOnly() {
         val mgr = nsdManager ?: return
         pairingDiscoveryListener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
         connectDiscoveryListener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
@@ -441,6 +527,8 @@ object WirelessDebuggingManager {
             }
         }
         registeredServiceCallbacks.clear()
+        resolveQueue.clear()
+        isResolvingLegacy.set(false)
         pairingDiscoveryListener = null
         connectDiscoveryListener = null
     }
