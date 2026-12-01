@@ -13,6 +13,7 @@ import com.example.shizuku.BuiltInScript
 import com.example.shizuku.ShellEnvironmentStatus
 import com.example.shizuku.ShellExecutionResult
 import com.example.shizuku.ShizukuAssetManager
+import com.example.uhid.InputSizePreset
 import com.example.uhid.UhidBusEngine
 import com.example.uhid.UhidBusState
 import com.example.uhid.UhidBusType
@@ -53,6 +54,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     init {
+        UhidBusEngine.syncFromAndroidContext(application, applySensitivityIfSynced = false)
         refreshPermissionsAndBridges()
         loadPreferences()
         provisionScriptsAndInspect()
@@ -61,16 +63,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadPreferences() {
         viewModelScope.launch {
             prefsRepo.settingsFlow.collect { settings: TrackpadSettings ->
-                UhidBusEngine.setSensitivity(settings.sensitivity)
+                UhidBusEngine.setSizePreset(settings.sizePreset)
+                UhidBusEngine.setSyncNativeApiConfig(settings.syncNativeApiConfig)
+                if (settings.syncNativeApiConfig) {
+                    UhidBusEngine.syncFromAndroidContext(getApplication(), applySensitivityIfSynced = true)
+                } else {
+                    UhidBusEngine.setSensitivity(settings.sensitivity)
+                }
                 UhidBusEngine.setAccelerationEnabled(settings.accelerationEnabled)
                 UhidBusEngine.setNaturalScroll(settings.naturalScroll)
                 UhidBusEngine.setBusType(settings.busType)
+                UhidBusEngine.setTrackpadLongPressEnabled(settings.trackpadLongPressEnabled)
+                UhidBusEngine.setTwoClickSwipeEnabled(settings.twoClickSwipeEnabled)
             }
         }
     }
 
     fun refreshPermissionsAndBridges() {
         val ctx = getApplication<Application>()
+        UhidBusEngine.syncFromAndroidContext(ctx, applySensitivityIfSynced = true)
         val granted = Settings.canDrawOverlays(ctx)
         _uiState.update { it.copy(overlayPermissionGranted = granted) }
         UhidBusEngine.refreshBridgeStatus()
@@ -173,8 +184,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSensitivity(value: Float) {
+        UhidBusEngine.setSyncNativeApiConfig(false)
         UhidBusEngine.setSensitivity(value)
-        viewModelScope.launch { prefsRepo.setSensitivity(value) }
+        viewModelScope.launch {
+            prefsRepo.setSyncNativeApiConfig(false)
+            prefsRepo.setSensitivity(value)
+        }
     }
 
     fun updateAcceleration(enabled: Boolean) {
@@ -190,6 +205,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateBusType(busType: UhidBusType) {
         UhidBusEngine.setBusType(busType)
         viewModelScope.launch { prefsRepo.setBusType(busType) }
+    }
+
+    fun updateSizePreset(preset: InputSizePreset) {
+        UhidBusEngine.setSizePreset(preset)
+        viewModelScope.launch { prefsRepo.setSizePreset(preset) }
+    }
+
+    fun updateSyncNativeApiConfig(sync: Boolean) {
+        UhidBusEngine.setSyncNativeApiConfig(sync)
+        if (sync) {
+            UhidBusEngine.syncFromAndroidContext(getApplication(), applySensitivityIfSynced = true)
+        }
+        viewModelScope.launch { prefsRepo.setSyncNativeApiConfig(sync) }
+    }
+
+    fun syncNowToNativeAndroidConfig() {
+        val ctx = getApplication<Application>()
+        UhidBusEngine.setSyncNativeApiConfig(true)
+        UhidBusEngine.syncFromAndroidContext(ctx, applySensitivityIfSynced = true)
+        val nc = UhidBusEngine.state.value.nativeConfig
+        viewModelScope.launch {
+            prefsRepo.setSyncNativeApiConfig(true)
+        }
+        showBanner(
+            "Synced native Android API (${nc.densityDpi}dpi, slop=${nc.touchSlopPx.toInt()}px, hold=${nc.longPressTimeoutMs}ms)"
+        )
+    }
+
+    fun updateTrackpadLongPress(enabled: Boolean) {
+        UhidBusEngine.setTrackpadLongPressEnabled(enabled)
+        viewModelScope.launch { prefsRepo.setTrackpadLongPressEnabled(enabled) }
+    }
+
+    fun updateTwoClickSwipe(enabled: Boolean) {
+        UhidBusEngine.setTwoClickSwipeEnabled(enabled)
+        viewModelScope.launch { prefsRepo.setTwoClickSwipeEnabled(enabled) }
     }
 
     fun showBanner(message: String?) {

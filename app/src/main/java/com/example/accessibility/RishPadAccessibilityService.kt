@@ -83,33 +83,43 @@ class RishPadAccessibilityService : AccessibilityService() {
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
+    private val dragLock = Any()
+
     fun beginDragAt(xPx: Float, yPx: Float) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val x = xPx.coerceAtLeast(1f)
-        val y = yPx.coerceAtLeast(1f)
-        lastDragX = x
-        lastDragY = y
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 40L, true)
-        activeDragStroke = stroke
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        synchronized(dragLock) {
+            val x = xPx.coerceAtLeast(1f)
+            val y = yPx.coerceAtLeast(1f)
+            lastDragX = x
+            lastDragY = y
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 40L, true)
+            activeDragStroke = stroke
+            runCatching {
+                dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+            }
+        }
     }
 
     fun moveDragTo(xPx: Float, yPx: Float) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val prev = activeDragStroke ?: return
-        val x = xPx.coerceAtLeast(1f)
-        val y = yPx.coerceAtLeast(1f)
-        if (x == lastDragX && y == lastDragY) return
-        val path = Path().apply {
-            moveTo(lastDragX, lastDragY)
-            lineTo(x, y)
+        synchronized(dragLock) {
+            val prev = activeDragStroke ?: return
+            val x = xPx.coerceAtLeast(1f)
+            val y = yPx.coerceAtLeast(1f)
+            if (x == lastDragX && y == lastDragY) return
+            val path = Path().apply {
+                moveTo(lastDragX, lastDragY)
+                lineTo(x, y)
+            }
+            lastDragX = x
+            lastDragY = y
+            runCatching {
+                val next = prev.continueStroke(path, 0L, 24L, true)
+                activeDragStroke = next
+                dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, null)
+            }
         }
-        lastDragX = x
-        lastDragY = y
-        val next = prev.continueStroke(path, 0L, 24L, true)
-        activeDragStroke = next
-        dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, null)
     }
 
     fun endDragAt(xPx: Float, yPx: Float) {
@@ -117,20 +127,26 @@ class RishPadAccessibilityService : AccessibilityService() {
             performTapAt(xPx, yPx)
             return
         }
-        val prev = activeDragStroke
-        activeDragStroke = null
-        if (prev == null) {
-            performTapAt(xPx, yPx)
-            return
+        synchronized(dragLock) {
+            val prev = activeDragStroke
+            activeDragStroke = null
+            if (prev == null) {
+                performTapAt(xPx, yPx)
+                return
+            }
+            val x = xPx.coerceAtLeast(1f)
+            val y = yPx.coerceAtLeast(1f)
+            val path = Path().apply {
+                moveTo(lastDragX, lastDragY)
+                lineTo(x, y)
+            }
+            runCatching {
+                val finalStroke = prev.continueStroke(path, 0L, 24L, false)
+                dispatchGesture(GestureDescription.Builder().addStroke(finalStroke).build(), null, null)
+            }.onFailure {
+                performTapAt(x, y)
+            }
         }
-        val x = xPx.coerceAtLeast(1f)
-        val y = yPx.coerceAtLeast(1f)
-        val path = Path().apply {
-            moveTo(lastDragX, lastDragY)
-            lineTo(x, y)
-        }
-        val finalStroke = prev.continueStroke(path, 0L, 24L, false)
-        dispatchGesture(GestureDescription.Builder().addStroke(finalStroke).build(), null, null)
     }
 
     fun queueScrollAt(xPx: Float, yPx: Float, wheelDelta: Int, panDelta: Int) {

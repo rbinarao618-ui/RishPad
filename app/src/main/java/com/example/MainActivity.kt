@@ -336,7 +336,12 @@ fun RishPadApp(viewModel: MainViewModel = viewModel()) {
                             onSensitivityChange = viewModel::updateSensitivity,
                             onAccelerationChange = viewModel::updateAcceleration,
                             onNaturalScrollChange = viewModel::updateNaturalScroll,
-                            onBusTypeChange = viewModel::updateBusType
+                            onBusTypeChange = viewModel::updateBusType,
+                            onSizePresetChange = viewModel::updateSizePreset,
+                            onSyncNativeApiChange = viewModel::updateSyncNativeApiConfig,
+                            onSyncNativeApiNow = viewModel::syncNowToNativeAndroidConfig,
+                            onTrackpadLongPressChange = viewModel::updateTrackpadLongPress,
+                            onTwoClickSwipeChange = viewModel::updateTwoClickSwipe
                         )
 
                         AppTab.SHIZUKU_SCRIPTS -> ShizukuRishScreen(

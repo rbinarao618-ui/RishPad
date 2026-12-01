@@ -9,6 +9,7 @@ import com.example.adb.WirelessDebuggingManager
 import com.example.shizuku.BuiltInScript
 import com.example.shizuku.ShizukuAssetManager
 import com.example.uhid.HidKeyCodes
+import com.example.uhid.InputSizePreset
 import com.example.uhid.UhidBusEngine
 import com.example.uhid.UhidEventType
 import com.example.uhid.UhidProtocol
@@ -235,5 +236,61 @@ class UhidAndScriptsTest {
         UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_1, extraModifierMask = HidKeyCodes.MOD_LEFT_SHIFT)
         assertEquals("Hi,!", UhidBusEngine.state.value.typedBuffer)
         UhidBusEngine.clearTypedBuffer()
+    }
+
+    @Test
+    fun `gaming long-press key holds stay active until released and support multi-key 6kro`() {
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_W, true)
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_D, true)
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_SPACE, true)
+
+        val held = UhidBusEngine.state.value.activeHeldKeys
+        assertTrue(HidKeyCodes.KEY_W in held)
+        assertTrue(HidKeyCodes.KEY_D in held)
+        assertTrue(HidKeyCodes.KEY_SPACE in held)
+
+        Thread.sleep(20)
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_D, false)
+        val afterPartialRelease = UhidBusEngine.state.value
+        assertTrue(HidKeyCodes.KEY_W in afterPartialRelease.activeHeldKeys)
+        assertTrue(HidKeyCodes.KEY_SPACE in afterPartialRelease.activeHeldKeys)
+        assertTrue(HidKeyCodes.KEY_D !in afterPartialRelease.activeHeldKeys)
+        assertTrue(afterPartialRelease.lastHoldDurationMs >= 1L)
+
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_W, false)
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_SPACE, false)
+        assertTrue(UhidBusEngine.state.value.activeHeldKeys.isEmpty())
+    }
+
+    @Test
+    fun `two-click swipe cancels pending tap auto-release so lmb stays held`() = runTest {
+        UhidBusEngine.setTwoClickSwipeEnabled(true)
+        assertTrue(UhidBusEngine.state.value.twoClickSwipeEnabled)
+
+        UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_LEFT)
+        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, true)
+        Thread.sleep(90)
+        assertTrue((UhidBusEngine.state.value.activeButtonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0)
+
+        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, false)
+        assertEquals(0, UhidBusEngine.state.value.activeButtonsMask and UhidProtocol.MOUSE_BTN_LEFT)
+    }
+
+    @Test
+    fun `native android api sync and size presets configure high dpi and normal scaling`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        UhidBusEngine.setSyncNativeApiConfig(true)
+        UhidBusEngine.syncFromAndroidContext(context, applySensitivityIfSynced = true)
+
+        val state = UhidBusEngine.state.value
+        assertTrue(state.nativeConfig.densityDpi > 0)
+        assertTrue(state.nativeConfig.touchSlopPx >= 8f)
+        assertTrue(state.nativeConfig.longPressTimeoutMs >= 250L)
+        assertTrue(state.nativeConfig.doubleTapTimeoutMs >= 180L)
+
+        assertTrue(InputSizePreset.HIGH_DPI.keyHeightDp > InputSizePreset.NORMAL_NATIVE.keyHeightDp)
+        assertTrue(InputSizePreset.NORMAL_NATIVE.keyHeightDp > InputSizePreset.COMPACT.keyHeightDp)
+        assertTrue(InputSizePreset.HIGH_DPI.floatingTrackpadHeightDp > InputSizePreset.NORMAL_NATIVE.floatingTrackpadHeightDp)
+        assertTrue(InputSizePreset.HIGH_DPI.uiScale > InputSizePreset.NORMAL_NATIVE.uiScale)
     }
 }

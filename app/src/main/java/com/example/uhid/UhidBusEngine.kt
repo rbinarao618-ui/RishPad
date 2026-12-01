@@ -1,5 +1,9 @@
 package com.example.uhid
 
+import android.content.Context
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.view.ViewConfiguration
 import com.example.accessibility.RishPadAccessibilityService
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -8,6 +12,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +33,57 @@ enum class UhidPacketChannel {
     KEYBOARD,
     SYNTHETIC_SIM
 }
+
+enum class InputSizePreset(
+    val label: String,
+    val uiScale: Float,
+    val dpiGainMultiplier: Float,
+    val keyHeightDp: Int,
+    val compactKeyHeightDp: Int,
+    val floatingTrackpadHeightDp: Int,
+    val inAppTrackpadHeightDp: Int
+) {
+    COMPACT(
+        label = "Compact",
+        uiScale = 0.86f,
+        dpiGainMultiplier = 0.90f,
+        keyHeightDp = 36,
+        compactKeyHeightDp = 30,
+        floatingTrackpadHeightDp = 116,
+        inAppTrackpadHeightDp = 160
+    ),
+    NORMAL_NATIVE(
+        label = "Normal (Native)",
+        uiScale = 1.0f,
+        dpiGainMultiplier = 1.0f,
+        keyHeightDp = 44,
+        compactKeyHeightDp = 34,
+        floatingTrackpadHeightDp = 148,
+        inAppTrackpadHeightDp = 200
+    ),
+    HIGH_DPI(
+        label = "High DPI",
+        uiScale = 1.24f,
+        dpiGainMultiplier = 1.38f,
+        keyHeightDp = 52,
+        compactKeyHeightDp = 40,
+        floatingTrackpadHeightDp = 188,
+        inAppTrackpadHeightDp = 244
+    )
+}
+
+data class NativeApiConfig(
+    val density: Float = 2.75f,
+    val densityDpi: Int = DisplayMetrics.DENSITY_XXHIGH,
+    val smallestWidthDp: Int = 360,
+    val touchSlopPx: Float = 24f,
+    val tapTimeoutMs: Long = 100L,
+    val longPressTimeoutMs: Long = 400L,
+    val doubleTapTimeoutMs: Long = 300L,
+    val systemPointerSpeed: Int = 0,
+    val nativePointerGain: Float = 1.0f,
+    val isHighDpiDisplay: Boolean = false
+)
 
 data class UhidPacketRecord(
     val id: Long,
@@ -54,9 +110,16 @@ data class UhidBusState(
     val guiderHeightPx: Float = 1920f,
     val activeButtonsMask: Int = 0,
     val activeModifiersMask: Int = 0,
+    val activeHeldKeys: Set<Int> = emptySet(),
+    val lastHoldDurationMs: Long = 0L,
     val sensitivity: Float = 1.4f,
     val accelerationEnabled: Boolean = true,
     val naturalScroll: Boolean = false,
+    val sizePreset: InputSizePreset = InputSizePreset.NORMAL_NATIVE,
+    val syncNativeApiConfig: Boolean = true,
+    val nativeConfig: NativeApiConfig = NativeApiConfig(),
+    val trackpadLongPressEnabled: Boolean = true,
+    val twoClickSwipeEnabled: Boolean = true,
     val packetsSent: Long = 0L,
     val bytesTransmitted: Long = 0L,
     val lastMouseDx: Int = 0,
@@ -76,7 +139,7 @@ data class UhidBusState(
 
 /**
  * Shared UHID Bus & Hardware Input Bridge Engine.
- * Encodes trackpad gestures & keyboard taps into real struct uhid_event frames and forwards them to:
+ * Encodes trackpad gestures & keyboard holds/taps into real struct uhid_event frames and forwards them to:
  * 1) UhidKernelDaemon (/dev/uhid KERN_UHID with Android's actual default OS cursor, or SHIZUKU_INJECT),
  * 2) RishPadAccessibilityService (Zero Wireless Debugging / Zero ADB / Zero Root on-device bridge), and
  * 3) Local Virtual Mouse Guider cursor & packet telemetry stream.
@@ -90,6 +153,13 @@ object UhidBusEngine {
     private val _state = MutableStateFlow(UhidBusState())
     val state: StateFlow<UhidBusState> = _state.asStateFlow()
 
+    private val keyStateLock = Any()
+    private val mouseTapLock = Any()
+    private val pendingTapJobs = mutableMapOf<Int, Job>()
+    private val heldKeyDownTimestamps = LinkedHashMap<Int, Long>()
+    private val heldKeyExtraMods = mutableMapOf<Int, Int>()
+    private var stickyKeyConsumedByHold = false
+
     private var simJob: Job? = null
     private var fracDx = 0f
     private var fracDy = 0f
@@ -100,8 +170,69 @@ object UhidBusEngine {
         attachVirtualDevice()
     }
 
+    fun syncFromAndroidContext(context: Context, applySensitivityIfSynced: Boolean = true) {
+        val dm = context.resources.displayMetrics
+        val cfg = context.resources.configuration
+        val vc = runCatching { ViewConfiguration.get(context) }.getOrNull()
+        val pointerSpeed = runCatching {
+            Settings.System.getInt(context.contentResolver, "pointer_speed", 0)
+        }.getOrDefault(0).coerceIn(-7, 7)
+
+        // Matches Android InputManager PointerController gain curve around 1.0x at speed=0
+        val nativeGain = (2.0.pow(pointerSpeed / 7.0)).toFloat().coerceIn(0.4f, 2.5f)
+        val densityDpi = dm.densityDpi.coerceAtLeast(DisplayMetrics.DENSITY_LOW)
+        val swDp = cfg.smallestScreenWidthDp.takeIf { it > 0 } ?: 360
+        val isHighDpi = densityDpi >= DisplayMetrics.DENSITY_XXHIGH || swDp >= 520
+
+        val resolvedNative = NativeApiConfig(
+            density = dm.density.coerceAtLeast(0.75f),
+            densityDpi = densityDpi,
+            smallestWidthDp = swDp,
+            touchSlopPx = (vc?.scaledTouchSlop?.toFloat() ?: (8f * dm.density)).coerceAtLeast(8f),
+            tapTimeoutMs = ViewConfiguration.getTapTimeout().toLong().coerceIn(80L, 250L),
+            longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong().coerceIn(250L, 1200L),
+            doubleTapTimeoutMs = ViewConfiguration.getDoubleTapTimeout().toLong().coerceIn(180L, 500L),
+            systemPointerSpeed = pointerSpeed,
+            nativePointerGain = nativeGain,
+            isHighDpiDisplay = isHighDpi
+        )
+
+        _state.update { curr ->
+            val nextSensitivity = if (applySensitivityIfSynced && curr.syncNativeApiConfig) {
+                resolvedNative.nativePointerGain
+            } else {
+                curr.sensitivity
+            }
+            curr.copy(
+                nativeConfig = resolvedNative,
+                sensitivity = nextSensitivity
+            )
+        }
+    }
+
     fun setPreferNativeDefaultCursor(prefer: Boolean) {
         _state.update { it.copy(preferNativeDefaultCursor = prefer) }
+    }
+
+    fun setSizePreset(preset: InputSizePreset) {
+        _state.update { it.copy(sizePreset = preset) }
+    }
+
+    fun setSyncNativeApiConfig(sync: Boolean) {
+        _state.update { curr ->
+            curr.copy(
+                syncNativeApiConfig = sync,
+                sensitivity = if (sync) curr.nativeConfig.nativePointerGain else curr.sensitivity
+            )
+        }
+    }
+
+    fun setTrackpadLongPressEnabled(enabled: Boolean) {
+        _state.update { it.copy(trackpadLongPressEnabled = enabled) }
+    }
+
+    fun setTwoClickSwipeEnabled(enabled: Boolean) {
+        _state.update { it.copy(twoClickSwipeEnabled = enabled) }
     }
 
     fun refreshBridgeStatus() {
@@ -177,6 +308,10 @@ object UhidBusEngine {
 
     fun detachVirtualDevice() {
         stopSignalGenerator()
+        synchronized(keyStateLock) {
+            heldKeyDownTimestamps.clear()
+            heldKeyExtraMods.clear()
+        }
         val closeFrame = UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_CLOSE)
         val stopFrame = UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_STOP)
         val destroyFrame = UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_DESTROY)
@@ -204,7 +339,15 @@ object UhidBusEngine {
             uhidFrame = destroyFrame,
             summary = "Destroyed virtual UHID device node"
         )
-        _state.update { it.copy(deviceAttached = false, deviceOpen = false, activeButtonsMask = 0) }
+        _state.update {
+            it.copy(
+                deviceAttached = false,
+                deviceOpen = false,
+                activeButtonsMask = 0,
+                activeModifiersMask = 0,
+                activeHeldKeys = emptySet()
+            )
+        }
     }
 
     fun updateGuiderBounds(widthPx: Float, heightPx: Float) {
@@ -265,13 +408,15 @@ object UhidBusEngine {
     fun dispatchTrackpadDelta(rawDxPx: Float, rawDyPx: Float, synthetic: Boolean = false) {
         ensureAttached()
         val current = _state.value
-        val speed = hypot(rawDxPx, rawDyPx)
+        // Normalize raw touch pixels against DisplayMetrics density so physical swipe distance matches across DPI configs
+        val dpiNorm = (2.75f / current.nativeConfig.density).coerceIn(0.55f, 1.85f)
+        val speed = hypot(rawDxPx, rawDyPx) * dpiNorm
         val accelFactor = if (current.accelerationEnabled) {
             1f + (speed / 28f).coerceAtMost(1.35f)
         } else {
             1f
         }
-        val gain = current.sensitivity * accelFactor
+        val gain = current.sensitivity * current.sizePreset.dpiGainMultiplier * dpiNorm * accelFactor
         fracDx += rawDxPx * gain
         fracDy += rawDyPx * gain
 
@@ -302,9 +447,11 @@ object UhidBusEngine {
 
     fun dispatchScrollDelta(rawDxPx: Float, rawDyPx: Float) {
         ensureAttached()
-        val sign = if (_state.value.naturalScroll) 1f else -1f
-        fracWheel += (rawDyPx / 18f) * sign
-        fracPan += (rawDxPx / 18f) * sign
+        val current = _state.value
+        val sign = if (current.naturalScroll) 1f else -1f
+        val scrollStepPx = (current.nativeConfig.density * 7.2f).coerceIn(12f, 34f)
+        fracWheel += (rawDyPx / scrollStepPx) * sign
+        fracPan += (rawDxPx / scrollStepPx) * sign
 
         val wheelInt = fracWheel.roundToInt().coerceIn(-127, 127)
         val panInt = fracPan.roundToInt().coerceIn(-127, 127)
@@ -313,7 +460,7 @@ object UhidBusEngine {
         fracWheel -= wheelInt
         fracPan -= panInt
         emitMousePacket(
-            buttonsMask = _state.value.activeButtonsMask,
+            buttonsMask = current.activeButtonsMask,
             dx = 0,
             dy = 0,
             wheel = wheelInt,
@@ -324,6 +471,11 @@ object UhidBusEngine {
 
     fun setMouseButton(buttonBit: Int, pressed: Boolean) {
         ensureAttached()
+        if (pressed) {
+            synchronized(mouseTapLock) {
+                pendingTapJobs.remove(buttonBit)?.cancel()
+            }
+        }
         val currentMask = _state.value.activeButtonsMask
         val nextMask = if (pressed) currentMask or buttonBit else currentMask and buttonBit.inv()
         if (nextMask != currentMask || pressed) {
@@ -369,16 +521,119 @@ object UhidBusEngine {
 
     fun tapMouseButton(buttonBit: Int) {
         setMouseButton(buttonBit, true)
-        scope.launch {
+        val releaseJob = scope.launch {
             delay(55)
             setMouseButton(buttonBit, false)
+        }
+        synchronized(mouseTapLock) {
+            pendingTapJobs.remove(buttonBit)?.cancel()
+            pendingTapJobs[buttonBit] = releaseJob
         }
     }
 
     fun toggleModifier(modBit: Int) {
         val next = _state.value.activeModifiersMask xor modBit
+        val heldKeys = synchronized(keyStateLock) { heldKeyDownTimestamps.keys.take(6) }
         _state.update { it.copy(activeModifiersMask = next) }
-        emitKeyboardPacket(next, emptyList(), UhidPacketChannel.KEYBOARD)
+        emitKeyboardPacket(next, heldKeys, UhidPacketChannel.KEYBOARD)
+    }
+
+    fun setModifierHeld(modBit: Int, held: Boolean) {
+        ensureAttached()
+        val currMask = _state.value.activeModifiersMask
+        val nextMask = if (held) currMask or modBit else currMask and modBit.inv()
+        val heldKeys = synchronized(keyStateLock) { heldKeyDownTimestamps.keys.take(6) }
+        if (nextMask != currMask) {
+            _state.update { it.copy(activeModifiersMask = nextMask) }
+            emitKeyboardPacket(nextMask, heldKeys, UhidPacketChannel.KEYBOARD)
+        }
+    }
+
+    /**
+     * Gaming-capable press/release key handler supporting arbitrary press durations
+     * and simultaneous multi-key holds (6-key HID rollover).
+     */
+    fun setKeyPressed(
+        usageCode: Int,
+        pressed: Boolean,
+        extraModifierMask: Int = 0,
+        displayLabel: String? = null
+    ) {
+        ensureAttached()
+        var heldKeysSnapshot: List<Int>
+        var combinedModSnapshot: Int
+        var holdDurationMs = 0L
+        var shouldDispatchPressSideEffects = false
+
+        synchronized(keyStateLock) {
+            if (pressed) {
+                val alreadyDown = heldKeyDownTimestamps.containsKey(usageCode)
+                if (!alreadyDown) {
+                    heldKeyDownTimestamps[usageCode] = System.currentTimeMillis()
+                    if (extraModifierMask != 0) {
+                        heldKeyExtraMods[usageCode] = extraModifierMask
+                    }
+                    shouldDispatchPressSideEffects = true
+                    if (_state.value.activeModifiersMask != 0) {
+                        stickyKeyConsumedByHold = true
+                    }
+                }
+            } else {
+                val downAt = heldKeyDownTimestamps.remove(usageCode)
+                heldKeyExtraMods.remove(usageCode)
+                if (downAt != null) {
+                    holdDurationMs = (System.currentTimeMillis() - downAt).coerceAtLeast(1L)
+                }
+            }
+
+            heldKeysSnapshot = heldKeyDownTimestamps.keys.take(6)
+            val extraCombined = heldKeyExtraMods.values.fold(0) { acc, m -> acc or m }
+            val stickyMask = if (!pressed && heldKeysSnapshot.isEmpty() && stickyKeyConsumedByHold) {
+                stickyKeyConsumedByHold = false
+                0
+            } else {
+                _state.value.activeModifiersMask
+            }
+            combinedModSnapshot = stickyMask or extraCombined
+            if (!pressed && heldKeysSnapshot.isEmpty() && stickyMask == 0 && _state.value.activeModifiersMask != 0) {
+                _state.update { it.copy(activeModifiersMask = 0) }
+            }
+        }
+
+        val label = if (pressed) {
+            displayLabel ?: HidKeyCodes.usageName(usageCode)
+        } else if (heldKeysSnapshot.isEmpty()) {
+            "REL (${holdDurationMs}ms)"
+        } else {
+            heldKeysSnapshot.joinToString("+") { HidKeyCodes.usageName(it) }
+        }
+
+        _state.update { curr ->
+            curr.copy(
+                activeHeldKeys = heldKeysSnapshot.toSet(),
+                lastHoldDurationMs = if (!pressed && holdDurationMs > 0L) holdDurationMs else curr.lastHoldDurationMs
+            )
+        }
+
+        emitKeyboardPacket(
+            modifierMask = combinedModSnapshot,
+            keyCodes = heldKeysSnapshot,
+            channel = UhidPacketChannel.KEYBOARD,
+            labelOverride = label
+        )
+
+        if (shouldDispatchPressSideEffects) {
+            applyKeyToTypedBuffer(usageCode, combinedModSnapshot)
+            if (UhidDaemonClient.connectedDaemonMode == null) {
+                val curr = _state.value
+                RishPadAccessibilityService.current()?.performKeyUsage(
+                    usageCode = usageCode,
+                    modifierMask = combinedModSnapshot,
+                    cursorX = curr.cursorNormX * curr.guiderWidthPx,
+                    cursorY = curr.cursorNormY * curr.guiderHeightPx
+                )
+            }
+        }
     }
 
     fun sendKeyTap(usageCode: Int, extraModifierMask: Int = 0, displayLabel: String? = null) {
@@ -401,7 +656,7 @@ object UhidBusEngine {
 
         scope.launch {
             delay(45)
-            _state.update { it.copy(activeModifiersMask = 0) }
+            _state.update { it.copy(activeModifiersMask = 0, activeHeldKeys = emptySet()) }
             emitKeyboardPacket(0, emptyList(), UhidPacketChannel.KEYBOARD, "REL")
         }
     }

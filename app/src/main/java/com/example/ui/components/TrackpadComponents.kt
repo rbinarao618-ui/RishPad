@@ -59,6 +59,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +84,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.uhid.HidKeyCodes
+import com.example.uhid.InputSizePreset
+import com.example.uhid.NativeApiConfig
 import com.example.uhid.UhidBusEngine
 import com.example.uhid.UhidProtocol
 import com.example.ui.theme.AmberPulse
@@ -99,6 +102,9 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Precision capacitive trackpad surface that emits relative delta & scroll gestures
@@ -111,14 +117,24 @@ fun VirtualTrackpadSurface(
     lastReportHex: String,
     compact: Boolean = false,
     heightDp: Dp? = null,
+    sizePreset: InputSizePreset = InputSizePreset.NORMAL_NATIVE,
+    nativeConfig: NativeApiConfig = NativeApiConfig(),
+    longPressToHoldEnabled: Boolean = true,
+    twoClickSwipeEnabled: Boolean = true,
     modifier: Modifier = Modifier,
     testTagName: String = "virtual_trackpad_surface"
 ) {
     val cdText = stringResource(R.string.cd_trackpad_surface)
     var activePointerPos by remember { mutableStateOf<Offset?>(null) }
+    var holdBadgeActive by remember { mutableStateOf(false) }
+    var holdBadgeText by remember { mutableStateOf("HOLDING LMB (ANY DURATION)") }
     val trailPoints = remember { mutableStateListOf<Offset>() }
     var lastTapTimeMs by remember { mutableStateOf(0L) }
-    val resolvedHeight = heightDp ?: if (compact) 146.dp else 210.dp
+    val resolvedHeight = heightDp ?: (if (compact) sizePreset.floatingTrackpadHeightDp.dp else sizePreset.inAppTrackpadHeightDp.dp)
+    val touchSlop = nativeConfig.touchSlopPx.coerceAtLeast(10f)
+    val doubleTapMs = nativeConfig.doubleTapTimeoutMs.coerceIn(180L, 450L)
+    val tapMaxMs = nativeConfig.tapTimeoutMs.coerceAtLeast(180L)
+    val longPressMs = nativeConfig.longPressTimeoutMs.coerceIn(250L, 1200L)
 
     Box(
         modifier = modifier
@@ -130,66 +146,98 @@ fun VirtualTrackpadSurface(
                     colors = listOf(ObsidianSurfaceHigh, ObsidianSurface)
                 )
             )
-            .border(1.dp, ObsidianOutline, RoundedCornerShape(16.dp))
+            .border(
+                width = 1.dp,
+                color = if (holdBadgeActive) EmeraldSignal else ObsidianOutline,
+                shape = RoundedCornerShape(16.dp)
+            )
             .testTag(testTagName)
             .semantics { contentDescription = cdText }
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val firstDown = awaitFirstDown(requireUnconsumed = false)
-                    val downTime = System.currentTimeMillis()
-                    val isDoubleTapDrag = (downTime - lastTapTimeMs) < 260L
-                    var engagedDragHold = false
-                    if (isDoubleTapDrag) {
-                        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, true)
-                        engagedDragHold = true
-                    }
+            .pointerInput(longPressToHoldEnabled, twoClickSwipeEnabled, touchSlop, doubleTapMs, tapMaxMs, longPressMs) {
+                coroutineScope {
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val downTime = System.currentTimeMillis()
+                        val isDoubleTapDrag = twoClickSwipeEnabled && (downTime - lastTapTimeMs) < doubleTapMs
+                        var engagedDragHold = false
+                        if (isDoubleTapDrag) {
+                            UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, true)
+                            engagedDragHold = true
+                            holdBadgeActive = true
+                            holdBadgeText = "2-CLICK SWIPE (LMB HOLD)"
+                        }
 
-                    var totalTravel = 0f
-                    var maxPointers = 1
-                    var lastCentroid = firstDown.position
-                    activePointerPos = firstDown.position
-                    trailPoints.clear()
-                    trailPoints.add(firstDown.position)
+                        var totalTravel = 0f
+                        var maxPointers = 1
+                        var lastCentroid = firstDown.position
+                        activePointerPos = firstDown.position
+                        trailPoints.clear()
+                        trailPoints.add(firstDown.position)
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val pressed = event.changes.filter { it.pressed }
-                        if (pressed.isEmpty()) break
-
-                        maxPointers = maxOf(maxPointers, pressed.size)
-                        val centroid = pressed.fold(Offset.Zero) { acc, c -> acc + c.position } / pressed.size.toFloat()
-                        val delta = centroid - lastCentroid
-
-                        if (pressed.any { it.positionChanged() } && (delta.x != 0f || delta.y != 0f)) {
-                            totalTravel += hypot(delta.x, delta.y)
-                            if (pressed.size >= 2) {
-                                UhidBusEngine.dispatchScrollDelta(delta.x, delta.y)
-                            } else {
-                                UhidBusEngine.dispatchTrackpadDelta(delta.x, delta.y)
+                        val longPressJob = if (!engagedDragHold && longPressToHoldEnabled) {
+                            launch {
+                                delay(longPressMs)
+                                if (totalTravel < touchSlop && maxPointers == 1) {
+                                    UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, true)
+                                    engagedDragHold = true
+                                    holdBadgeActive = true
+                                    holdBadgeText = "HOLDING LMB (ANY DURATION)"
+                                }
                             }
-                            activePointerPos = centroid
-                            trailPoints.add(centroid)
-                            if (trailPoints.size > 16) trailPoints.removeAt(0)
-                        }
-
-                        lastCentroid = centroid
-                        event.changes.forEach { it.consume() }
-                    }
-
-                    val elapsed = System.currentTimeMillis() - downTime
-                    if (engagedDragHold) {
-                        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, false)
-                        lastTapTimeMs = 0L
-                    } else if (totalTravel < 14f && elapsed < 240L) {
-                        if (maxPointers >= 2) {
-                            UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_RIGHT)
                         } else {
-                            UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_LEFT)
-                            lastTapTimeMs = System.currentTimeMillis()
+                            null
+                        }
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+
+                                maxPointers = maxOf(maxPointers, pressed.size)
+                                if (maxPointers > 1) {
+                                    longPressJob?.cancel()
+                                }
+                                val centroid = pressed.fold(Offset.Zero) { acc, c -> acc + c.position } / pressed.size.toFloat()
+                                val delta = centroid - lastCentroid
+
+                                if (pressed.any { it.positionChanged() } && (delta.x != 0f || delta.y != 0f)) {
+                                    totalTravel += hypot(delta.x, delta.y)
+                                    if (!engagedDragHold && totalTravel >= touchSlop) {
+                                        longPressJob?.cancel()
+                                    }
+                                    if (pressed.size >= 2) {
+                                        UhidBusEngine.dispatchScrollDelta(delta.x, delta.y)
+                                    } else {
+                                        UhidBusEngine.dispatchTrackpadDelta(delta.x, delta.y)
+                                    }
+                                    activePointerPos = centroid
+                                    trailPoints.add(centroid)
+                                    if (trailPoints.size > 16) trailPoints.removeAt(0)
+                                }
+
+                                lastCentroid = centroid
+                                event.changes.forEach { it.consume() }
+                            }
+                        } finally {
+                            longPressJob?.cancel()
+                            val elapsed = System.currentTimeMillis() - downTime
+                            if (engagedDragHold) {
+                                UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, false)
+                                lastTapTimeMs = 0L
+                            } else if (totalTravel < touchSlop && elapsed < tapMaxMs) {
+                                if (maxPointers >= 2) {
+                                    UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_RIGHT)
+                                } else {
+                                    UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_LEFT)
+                                    lastTapTimeMs = System.currentTimeMillis()
+                                }
+                            }
+                            holdBadgeActive = false
+                            activePointerPos = null
+                            trailPoints.clear()
                         }
                     }
-                    activePointerPos = null
-                    trailPoints.clear()
                 }
             }
     ) {
@@ -223,13 +271,14 @@ fun VirtualTrackpadSurface(
             }
 
             activePointerPos?.let { pos ->
+                val ringColor = if (holdBadgeActive) EmeraldSignal else CyanElectric
                 drawCircle(
-                    color = CyanElectric.copy(alpha = 0.22f),
-                    radius = 24.dp.toPx(),
+                    color = ringColor.copy(alpha = 0.24f),
+                    radius = if (holdBadgeActive) 30.dp.toPx() else 24.dp.toPx(),
                     center = pos
                 )
                 drawCircle(
-                    color = CyanElectric,
+                    color = ringColor,
                     radius = 6.dp.toPx(),
                     center = pos
                 )
@@ -247,13 +296,17 @@ fun VirtualTrackpadSurface(
             Icon(
                 imageVector = Icons.Rounded.TouchApp,
                 contentDescription = null,
-                tint = CyanElectric.copy(alpha = 0.8f),
+                tint = (if (holdBadgeActive) EmeraldSignal else CyanElectric).copy(alpha = 0.85f),
                 modifier = Modifier.size(14.dp)
             )
             Text(
-                text = "1F GUIDE · 2xDRAG LMB · 2F SCROLL",
+                text = if (holdBadgeActive) {
+                    holdBadgeText
+                } else {
+                    "1F GUIDE · 2-CLICK SWIPE · HOLD LMB · 2F SCROLL"
+                },
                 style = MaterialTheme.typography.labelSmall,
-                color = TextMuted,
+                color = if (holdBadgeActive) EmeraldSignal else TextMuted,
                 fontSize = 10.sp
             )
         }
@@ -288,9 +341,11 @@ fun MouseButtonAndKeyboardBar(
     keyboardOpen: Boolean,
     onToggleKeyboard: () -> Unit,
     compact: Boolean = false,
+    sizePreset: InputSizePreset = InputSizePreset.NORMAL_NATIVE,
     modifier: Modifier = Modifier
 ) {
     val kbdDesc = stringResource(R.string.cd_keyboard_toggle)
+    val btnHeight = ((if (compact) 42f else 48f) * sizePreset.uiScale).coerceIn(38f, 58f).dp
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -303,38 +358,38 @@ fun MouseButtonAndKeyboardBar(
         MouseHoldKey(
             label = "LMB",
             active = lmbActive,
+            buttonHeight = btnHeight,
             modifier = Modifier
                 .weight(1.25f)
                 .testTag("mouse_lmb_button"),
-            compact = compact,
             onPressChange = { pressed -> UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, pressed) }
         )
 
-        MouseActionKey(
+        MouseHoldKey(
             label = "MMB",
             active = mmbActive,
+            buttonHeight = btnHeight,
             modifier = Modifier
                 .weight(0.85f)
                 .testTag("mouse_mmb_button"),
-            compact = compact,
-            onClick = { UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_MIDDLE) }
+            onPressChange = { pressed -> UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_MIDDLE, pressed) }
         )
 
-        MouseActionKey(
+        MouseHoldKey(
             label = "RMB",
             active = rmbActive,
+            buttonHeight = btnHeight,
             modifier = Modifier
                 .weight(1.25f)
                 .testTag("mouse_rmb_button"),
-            compact = compact,
-            onClick = { UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_RIGHT) }
+            onPressChange = { pressed -> UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_RIGHT, pressed) }
         )
 
-        // Dedicated Keyboard Button requested by user
+        // Dedicated Keyboard Button
         FilledTonalButton(
             onClick = onToggleKeyboard,
             modifier = Modifier
-                .height(if (compact) 44.dp else 48.dp)
+                .height(btnHeight)
                 .testTag("keyboard_button")
                 .semantics { contentDescription = kbdDesc },
             shape = RoundedCornerShape(12.dp),
@@ -362,59 +417,29 @@ fun MouseButtonAndKeyboardBar(
 private fun MouseHoldKey(
     label: String,
     active: Boolean,
-    compact: Boolean,
+    buttonHeight: Dp,
     modifier: Modifier = Modifier,
     onPressChange: (Boolean) -> Unit
 ) {
+    val latestOnPressChange by rememberUpdatedState(onPressChange)
     Surface(
         modifier = modifier
-            .height(if (compact) 44.dp else 48.dp)
+            .height(buttonHeight)
             .clip(RoundedCornerShape(12.dp))
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
-                    onPressChange(true)
+                    latestOnPressChange(true)
                     try {
                         while (true) {
                             val ev = awaitPointerEvent()
                             if (ev.changes.none { it.pressed }) break
                         }
                     } finally {
-                        onPressChange(false)
+                        latestOnPressChange(false)
                     }
                 }
             }
-            .border(
-                width = 1.dp,
-                color = if (active) CyanElectric else ObsidianOutline,
-                shape = RoundedCornerShape(12.dp)
-            ),
-        color = if (active) CyanElectric.copy(alpha = 0.22f) else ObsidianSurfaceElevated
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = if (active) CyanElectric else TextPrimary
-            )
-        }
-    }
-}
-
-@Composable
-private fun MouseActionKey(
-    label: String,
-    active: Boolean,
-    compact: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    Surface(
-        modifier = modifier
-            .height(if (compact) 44.dp else 48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
             .border(
                 width = 1.dp,
                 color = if (active) CyanElectric else ObsidianOutline,
@@ -449,8 +474,12 @@ private data class GboardKeySpec(
 fun VirtualKeyboardDeck(
     visible: Boolean,
     activeModifiersMask: Int,
+    activeHeldKeys: Set<Int> = emptySet(),
+    lastHoldDurationMs: Long = 0L,
     compact: Boolean = false,
     dockedBottom: Boolean = true,
+    sizePreset: InputSizePreset = InputSizePreset.NORMAL_NATIVE,
+    nativeConfig: NativeApiConfig = NativeApiConfig(),
     showQuickTextInput: Boolean = true,
     onDismissKeyboard: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -459,6 +488,11 @@ fun VirtualKeyboardDeck(
     var showQuickTextField by remember { mutableStateOf(false) }
     // 0 = ABC QWERTY, 1 = ?123 primary symbols, 2 = =\< secondary symbols
     var keyboardLayer by remember { mutableIntStateOf(0) }
+    val uiScale = sizePreset.uiScale
+    val pillHeight = (28f * uiScale).coerceIn(24f, 38f).dp
+    val pillFontSp = (10f * uiScale).coerceIn(9f, 13f).sp
+    val longPressMs = nativeConfig.longPressTimeoutMs.coerceIn(250L, 1200L)
+    val modHoldThresholdMs = (longPressMs * 0.55f).roundToInt().toLong().coerceIn(180L, 320L)
 
     AnimatedVisibility(
         visible = visible,
@@ -497,7 +531,7 @@ fun VirtualKeyboardDeck(
                     ),
                 verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
             ) {
-                // Gboard-style top toolbar strip (modifiers, arrows, optional text sender, hide button)
+                // Gboard-style top toolbar strip (modifiers, arrows, hold status, optional text sender, hide button)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -513,40 +547,148 @@ fun VirtualKeyboardDeck(
                         if (showQuickTextInput) {
                             HidToolbarPill(
                                 label = "TXT",
-                                active = showQuickTextField
-                            ) { showQuickTextField = !showQuickTextField }
+                                active = showQuickTextField,
+                                pillHeight = pillHeight,
+                                fontSizeSp = pillFontSp.value,
+                                onClick = { showQuickTextField = !showQuickTextField }
+                            )
                         }
-                        HidToolbarPill("ESC") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_ESC) }
-                        HidToolbarPill("TAB") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_TAB) }
-                        HidToolbarPill(
+                        HidToolbarHoldPill(
+                            label = "ESC",
+                            held = HidKeyCodes.KEY_ESC in activeHeldKeys,
+                            pillHeight = pillHeight,
+                            fontSizeSp = pillFontSp.value,
+                            longPressMs = longPressMs,
+                            onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_ESC, down) }
+                        )
+                        HidToolbarHoldPill(
+                            label = "TAB",
+                            held = HidKeyCodes.KEY_TAB in activeHeldKeys,
+                            pillHeight = pillHeight,
+                            fontSizeSp = pillFontSp.value,
+                            longPressMs = longPressMs,
+                            onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_TAB, down) }
+                        )
+                        HidModifierPill(
                             label = "CTRL",
-                            active = (activeModifiersMask and HidKeyCodes.MOD_LEFT_CTRL) != 0
-                        ) { UhidBusEngine.toggleModifier(HidKeyCodes.MOD_LEFT_CTRL) }
-                        HidToolbarPill(
+                            modBit = HidKeyCodes.MOD_LEFT_CTRL,
+                            active = (activeModifiersMask and HidKeyCodes.MOD_LEFT_CTRL) != 0,
+                            pillHeight = pillHeight,
+                            fontSizeSp = pillFontSp.value,
+                            holdThresholdMs = modHoldThresholdMs
+                        )
+                        HidModifierPill(
                             label = "ALT",
-                            active = (activeModifiersMask and HidKeyCodes.MOD_LEFT_ALT) != 0
-                        ) { UhidBusEngine.toggleModifier(HidKeyCodes.MOD_LEFT_ALT) }
-                        HidToolbarIconPill(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Left arrow") {
-                            UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_LEFT)
+                            modBit = HidKeyCodes.MOD_LEFT_ALT,
+                            active = (activeModifiersMask and HidKeyCodes.MOD_LEFT_ALT) != 0,
+                            pillHeight = pillHeight,
+                            fontSizeSp = pillFontSp.value,
+                            holdThresholdMs = modHoldThresholdMs
+                        )
+                        HidToolbarHoldIconPill(
+                            icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                            desc = "Left arrow",
+                            held = HidKeyCodes.KEY_LEFT in activeHeldKeys,
+                            pillHeight = pillHeight,
+                            uiScale = uiScale,
+                            longPressMs = longPressMs,
+                            onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_LEFT, down) }
+                        )
+                        HidToolbarHoldIconPill(
+                            icon = Icons.Rounded.KeyboardArrowUp,
+                            desc = "Up arrow",
+                            held = HidKeyCodes.KEY_UP in activeHeldKeys,
+                            pillHeight = pillHeight,
+                            uiScale = uiScale,
+                            longPressMs = longPressMs,
+                            onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_UP, down) }
+                        )
+                        HidToolbarHoldIconPill(
+                            icon = Icons.Rounded.KeyboardArrowDown,
+                            desc = "Down arrow",
+                            held = HidKeyCodes.KEY_DOWN in activeHeldKeys,
+                            pillHeight = pillHeight,
+                            uiScale = uiScale,
+                            longPressMs = longPressMs,
+                            onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_DOWN, down) }
+                        )
+                        HidToolbarHoldIconPill(
+                            icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            desc = "Right arrow",
+                            held = HidKeyCodes.KEY_RIGHT in activeHeldKeys,
+                            pillHeight = pillHeight,
+                            uiScale = uiScale,
+                            longPressMs = longPressMs,
+                            onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_RIGHT, down) }
+                        )
+                        HidToolbarHoldPill(
+                            label = "HOME",
+                            held = HidKeyCodes.KEY_HOME in activeHeldKeys,
+                            pillHeight = pillHeight,
+                            fontSizeSp = pillFontSp.value,
+                            longPressMs = longPressMs,
+                            onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_HOME, down) }
+                        )
+                        HidToolbarHoldPill(
+                            label = "END",
+                            held = HidKeyCodes.KEY_END in activeHeldKeys,
+                            pillHeight = pillHeight,
+                            fontSizeSp = pillFontSp.value,
+                            longPressMs = longPressMs,
+                            onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_END, down) }
+                        )
+                        HidToolbarHoldPill(
+                            label = "DEL",
+                            held = HidKeyCodes.KEY_DELETE in activeHeldKeys,
+                            pillHeight = pillHeight,
+                            fontSizeSp = pillFontSp.value,
+                            longPressMs = longPressMs,
+                            onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_DELETE, down) }
+                        )
+                    }
+
+                    val sizeTag = when (sizePreset) {
+                        InputSizePreset.COMPACT -> "CMP"
+                        InputSizePreset.NORMAL_NATIVE -> "NAT"
+                        InputSizePreset.HIGH_DPI -> "HI-DPI"
+                    }
+                    val statusTag = when {
+                        activeHeldKeys.isNotEmpty() -> "HOLD×${activeHeldKeys.size}"
+                        lastHoldDurationMs > 0L -> "${lastHoldDurationMs}ms"
+                        else -> sizeTag
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .height(pillHeight)
+                            .border(
+                                1.dp,
+                                if (activeHeldKeys.isNotEmpty()) EmeraldSignal else ObsidianOutline.copy(alpha = 0.55f),
+                                RoundedCornerShape(7.dp)
+                            ),
+                        color = if (activeHeldKeys.isNotEmpty()) EmeraldSignal.copy(alpha = 0.2f) else ObsidianBg,
+                        shape = RoundedCornerShape(7.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = statusTag,
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = (pillFontSp.value - 0.5f).sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (activeHeldKeys.isNotEmpty()) EmeraldSignal else TextMuted,
+                                maxLines = 1
+                            )
                         }
-                        HidToolbarIconPill(Icons.Rounded.KeyboardArrowUp, "Up arrow") {
-                            UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_UP)
-                        }
-                        HidToolbarIconPill(Icons.Rounded.KeyboardArrowDown, "Down arrow") {
-                            UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_DOWN)
-                        }
-                        HidToolbarIconPill(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Right arrow") {
-                            UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_RIGHT)
-                        }
-                        HidToolbarPill("HOME") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_HOME) }
-                        HidToolbarPill("END") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_END) }
-                        HidToolbarPill("DEL") { UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_DELETE) }
                     }
 
                     if (onDismissKeyboard != null) {
                         HidToolbarIconPill(
                             icon = Icons.Rounded.KeyboardHide,
                             desc = "Hide keyboard",
+                            pillHeight = pillHeight,
+                            uiScale = uiScale,
                             onClick = onDismissKeyboard
                         )
                     }
@@ -608,8 +750,8 @@ fun VirtualKeyboardDeck(
 
                 val shiftActive = (activeModifiersMask and HidKeyCodes.MOD_LEFT_SHIFT) != 0
                 val keyGap = if (compact) 4.dp else 5.dp
-                val keyHeight = if (compact) 34.dp else 44.dp
-                val numRowHeight = if (compact) 30.dp else 38.dp
+                val keyHeight = (if (compact) sizePreset.compactKeyHeightDp else sizePreset.keyHeightDp).dp
+                val numRowHeight = ((if (compact) sizePreset.compactKeyHeightDp else sizePreset.keyHeightDp) * 0.85f).roundToInt().dp
 
                 val numRow = listOf(
                     GboardKeySpec("1", HidKeyCodes.KEY_1),
@@ -626,20 +768,24 @@ fun VirtualKeyboardDeck(
 
                 when (keyboardLayer) {
                     0 -> {
-                        // Number row (matching Mobile Gboard number row)
+                        // Number row (matching Mobile Gboard number row, supports gaming holds)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(keyGap)
                         ) {
                             numRow.forEach { k ->
-                                HidDeckKey(
+                                HidHoldDeckKey(
                                     label = k.label,
                                     modifier = Modifier.weight(1f),
                                     compact = compact,
-                                    keyHeight = numRowHeight
-                                ) {
-                                    UhidBusEngine.sendKeyTap(k.usageCode)
-                                }
+                                    keyHeight = numRowHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = k.usageCode in activeHeldKeys,
+                                    onPressChange = { down ->
+                                        UhidBusEngine.setKeyPressed(k.usageCode, down)
+                                    }
+                                )
                             }
                         }
 
@@ -656,9 +802,16 @@ fun VirtualKeyboardDeck(
                         ) {
                             row1.forEach { (ch, code) ->
                                 val lbl = if (shiftActive) ch.uppercase() else ch.toString()
-                                HidDeckKey(lbl, Modifier.weight(1f), compact, keyHeight = keyHeight) {
-                                    UhidBusEngine.sendKeyTap(code)
-                                }
+                                HidHoldDeckKey(
+                                    label = lbl,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = keyHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = code in activeHeldKeys,
+                                    onPressChange = { down -> UhidBusEngine.setKeyPressed(code, down) }
+                                )
                             }
                         }
 
@@ -675,9 +828,16 @@ fun VirtualKeyboardDeck(
                             Spacer(modifier = Modifier.weight(0.5f))
                             row2.forEach { (ch, code) ->
                                 val lbl = if (shiftActive) ch.uppercase() else ch.toString()
-                                HidDeckKey(lbl, Modifier.weight(1f), compact, keyHeight = keyHeight) {
-                                    UhidBusEngine.sendKeyTap(code)
-                                }
+                                HidHoldDeckKey(
+                                    label = lbl,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = keyHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = code in activeHeldKeys,
+                                    onPressChange = { down -> UhidBusEngine.setKeyPressed(code, down) }
+                                )
                             }
                             Spacer(modifier = Modifier.weight(0.5f))
                         }
@@ -692,26 +852,33 @@ fun VirtualKeyboardDeck(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(keyGap)
                         ) {
-                            HidDeckIconKey(
+                            HidModifierIconKey(
                                 icon = Icons.Rounded.KeyboardCapslock,
                                 desc = "Shift",
+                                modBit = HidKeyCodes.MOD_LEFT_SHIFT,
+                                active = shiftActive,
                                 modifier = Modifier
                                     .weight(1.5f)
                                     .testTag("kbd_shift_button"),
                                 compact = compact,
                                 keyHeight = keyHeight,
-                                actionKey = true,
-                                highlighted = shiftActive
-                            ) {
-                                UhidBusEngine.toggleModifier(HidKeyCodes.MOD_LEFT_SHIFT)
-                            }
+                                uiScale = uiScale,
+                                holdThresholdMs = modHoldThresholdMs
+                            )
                             row3.forEach { (ch, code) ->
                                 val lbl = if (shiftActive) ch.uppercase() else ch.toString()
-                                HidDeckKey(lbl, Modifier.weight(1f), compact, keyHeight = keyHeight) {
-                                    UhidBusEngine.sendKeyTap(code)
-                                }
+                                HidHoldDeckKey(
+                                    label = lbl,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = keyHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = code in activeHeldKeys,
+                                    onPressChange = { down -> UhidBusEngine.setKeyPressed(code, down) }
+                                )
                             }
-                            HidDeckIconKey(
+                            HidHoldDeckIconKey(
                                 icon = Icons.AutoMirrored.Rounded.Backspace,
                                 desc = "Backspace",
                                 modifier = Modifier
@@ -719,10 +886,12 @@ fun VirtualKeyboardDeck(
                                     .testTag("kbd_backspace_button"),
                                 compact = compact,
                                 keyHeight = keyHeight,
-                                actionKey = true
-                            ) {
-                                UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_BACKSPACE)
-                            }
+                                uiScale = uiScale,
+                                longPressMs = longPressMs,
+                                actionKey = true,
+                                held = HidKeyCodes.KEY_BACKSPACE in activeHeldKeys,
+                                onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_BACKSPACE, down) }
+                            )
                         }
                     }
 
@@ -733,9 +902,16 @@ fun VirtualKeyboardDeck(
                             horizontalArrangement = Arrangement.spacedBy(keyGap)
                         ) {
                             numRow.forEach { k ->
-                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = numRowHeight) {
-                                    UhidBusEngine.sendKeyTap(k.usageCode)
-                                }
+                                HidHoldDeckKey(
+                                    label = k.label,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = numRowHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = k.usageCode in activeHeldKeys,
+                                    onPressChange = { down -> UhidBusEngine.setKeyPressed(k.usageCode, down) }
+                                )
                             }
                         }
 
@@ -757,9 +933,18 @@ fun VirtualKeyboardDeck(
                             horizontalArrangement = Arrangement.spacedBy(keyGap)
                         ) {
                             symRow2.forEach { k ->
-                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = keyHeight) {
-                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
-                                }
+                                HidHoldDeckKey(
+                                    label = k.label,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = keyHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = k.usageCode in activeHeldKeys,
+                                    onPressChange = { down ->
+                                        UhidBusEngine.setKeyPressed(k.usageCode, down, k.extraMod, k.label)
+                                    }
+                                )
                             }
                         }
 
@@ -782,25 +967,37 @@ fun VirtualKeyboardDeck(
                                 modifier = Modifier.weight(1.5f),
                                 compact = compact,
                                 keyHeight = keyHeight,
+                                uiScale = uiScale,
                                 actionKey = true
                             ) {
                                 keyboardLayer = 2
                             }
                             symRow3.forEach { k ->
-                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = keyHeight) {
-                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
-                                }
+                                HidHoldDeckKey(
+                                    label = k.label,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = keyHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = k.usageCode in activeHeldKeys,
+                                    onPressChange = { down ->
+                                        UhidBusEngine.setKeyPressed(k.usageCode, down, k.extraMod, k.label)
+                                    }
+                                )
                             }
-                            HidDeckIconKey(
+                            HidHoldDeckIconKey(
                                 icon = Icons.AutoMirrored.Rounded.Backspace,
                                 desc = "Backspace",
                                 modifier = Modifier.weight(1.5f),
                                 compact = compact,
                                 keyHeight = keyHeight,
-                                actionKey = true
-                            ) {
-                                UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_BACKSPACE)
-                            }
+                                uiScale = uiScale,
+                                longPressMs = longPressMs,
+                                actionKey = true,
+                                held = HidKeyCodes.KEY_BACKSPACE in activeHeldKeys,
+                                onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_BACKSPACE, down) }
+                            )
                         }
                     }
 
@@ -823,9 +1020,18 @@ fun VirtualKeyboardDeck(
                             horizontalArrangement = Arrangement.spacedBy(keyGap)
                         ) {
                             extRow1.forEach { k ->
-                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = numRowHeight) {
-                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
-                                }
+                                HidHoldDeckKey(
+                                    label = k.label,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = numRowHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = k.usageCode in activeHeldKeys,
+                                    onPressChange = { down ->
+                                        UhidBusEngine.setKeyPressed(k.usageCode, down, k.extraMod, k.label)
+                                    }
+                                )
                             }
                         }
 
@@ -847,9 +1053,18 @@ fun VirtualKeyboardDeck(
                             horizontalArrangement = Arrangement.spacedBy(keyGap)
                         ) {
                             extRow2.forEach { k ->
-                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = keyHeight) {
-                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
-                                }
+                                HidHoldDeckKey(
+                                    label = k.label,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = keyHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = k.usageCode in activeHeldKeys,
+                                    onPressChange = { down ->
+                                        UhidBusEngine.setKeyPressed(k.usageCode, down, k.extraMod, k.label)
+                                    }
+                                )
                             }
                         }
 
@@ -872,25 +1087,37 @@ fun VirtualKeyboardDeck(
                                 modifier = Modifier.weight(1.5f),
                                 compact = compact,
                                 keyHeight = keyHeight,
+                                uiScale = uiScale,
                                 actionKey = true
                             ) {
                                 keyboardLayer = 1
                             }
                             extRow3.forEach { k ->
-                                HidDeckKey(k.label, Modifier.weight(1f), compact, keyHeight = keyHeight) {
-                                    UhidBusEngine.sendKeyTap(k.usageCode, k.extraMod, k.label)
-                                }
+                                HidHoldDeckKey(
+                                    label = k.label,
+                                    modifier = Modifier.weight(1f),
+                                    compact = compact,
+                                    keyHeight = keyHeight,
+                                    uiScale = uiScale,
+                                    longPressMs = longPressMs,
+                                    held = k.usageCode in activeHeldKeys,
+                                    onPressChange = { down ->
+                                        UhidBusEngine.setKeyPressed(k.usageCode, down, k.extraMod, k.label)
+                                    }
+                                )
                             }
-                            HidDeckIconKey(
+                            HidHoldDeckIconKey(
                                 icon = Icons.AutoMirrored.Rounded.Backspace,
                                 desc = "Backspace",
                                 modifier = Modifier.weight(1.5f),
                                 compact = compact,
                                 keyHeight = keyHeight,
-                                actionKey = true
-                            ) {
-                                UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_BACKSPACE)
-                            }
+                                uiScale = uiScale,
+                                longPressMs = longPressMs,
+                                actionKey = true,
+                                held = HidKeyCodes.KEY_BACKSPACE in activeHeldKeys,
+                                onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_BACKSPACE, down) }
+                            )
                         }
                     }
                 }
@@ -908,39 +1135,50 @@ fun VirtualKeyboardDeck(
                             .testTag("kbd_layer_toggle_button"),
                         compact = compact,
                         keyHeight = keyHeight,
+                        uiScale = uiScale,
                         actionKey = true
                     ) {
                         keyboardLayer = if (keyboardLayer == 0) 1 else 0
                     }
-                    HidDeckKey(
+                    HidHoldDeckKey(
                         label = ",",
                         modifier = Modifier.weight(1.0f),
                         compact = compact,
                         keyHeight = keyHeight,
-                        actionKey = true
-                    ) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_COMMA, displayLabel = ",")
-                    }
-                    HidDeckKey(
+                        uiScale = uiScale,
+                        longPressMs = longPressMs,
+                        actionKey = true,
+                        held = HidKeyCodes.KEY_COMMA in activeHeldKeys,
+                        onPressChange = { down ->
+                            UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_COMMA, down, displayLabel = ",")
+                        }
+                    )
+                    HidHoldDeckKey(
                         label = "space",
                         modifier = Modifier
                             .weight(5.0f)
                             .testTag("kbd_space_button"),
                         compact = compact,
-                        keyHeight = keyHeight
-                    ) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_SPACE)
-                    }
-                    HidDeckKey(
+                        keyHeight = keyHeight,
+                        uiScale = uiScale,
+                        longPressMs = longPressMs,
+                        held = HidKeyCodes.KEY_SPACE in activeHeldKeys,
+                        onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_SPACE, down) }
+                    )
+                    HidHoldDeckKey(
                         label = ".",
                         modifier = Modifier.weight(1.0f),
                         compact = compact,
                         keyHeight = keyHeight,
-                        actionKey = true
-                    ) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_DOT, displayLabel = ".")
-                    }
-                    HidDeckIconKey(
+                        uiScale = uiScale,
+                        longPressMs = longPressMs,
+                        actionKey = true,
+                        held = HidKeyCodes.KEY_DOT in activeHeldKeys,
+                        onPressChange = { down ->
+                            UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_DOT, down, displayLabel = ".")
+                        }
+                    )
+                    HidHoldDeckIconKey(
                         icon = Icons.AutoMirrored.Rounded.KeyboardReturn,
                         desc = "Enter",
                         modifier = Modifier
@@ -948,10 +1186,12 @@ fun VirtualKeyboardDeck(
                             .testTag("kbd_enter_button"),
                         compact = compact,
                         keyHeight = keyHeight,
-                        accent = true
-                    ) {
-                        UhidBusEngine.sendKeyTap(HidKeyCodes.KEY_ENTER)
-                    }
+                        uiScale = uiScale,
+                        longPressMs = longPressMs,
+                        accent = true,
+                        held = HidKeyCodes.KEY_ENTER in activeHeldKeys,
+                        onPressChange = { down -> UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_ENTER, down) }
+                    )
                 }
             }
         }
@@ -962,11 +1202,13 @@ fun VirtualKeyboardDeck(
 private fun HidToolbarPill(
     label: String,
     active: Boolean = false,
+    pillHeight: Dp = 28.dp,
+    fontSizeSp: Float = 10f,
     onClick: () -> Unit
 ) {
     Surface(
         modifier = Modifier
-            .height(28.dp)
+            .height(pillHeight)
             .clip(RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
             .border(
@@ -983,7 +1225,126 @@ private fun HidToolbarPill(
             Text(
                 text = label,
                 fontFamily = JetBrainsMonoFamily,
-                fontSize = 10.sp,
+                fontSize = fontSizeSp.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (active) AmberPulse else TextSecondary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun HidToolbarHoldPill(
+    label: String,
+    held: Boolean = false,
+    pillHeight: Dp = 28.dp,
+    fontSizeSp: Float = 10f,
+    longPressMs: Long = 400L,
+    onPressChange: (Boolean) -> Unit
+) {
+    val latestOnPressChange by rememberUpdatedState(onPressChange)
+    var longHeld by remember { mutableStateOf(false) }
+    LaunchedEffect(held, longPressMs) {
+        if (held) {
+            delay(longPressMs)
+            longHeld = true
+        } else {
+            longHeld = false
+        }
+    }
+    val holdAccent = if (longHeld) EmeraldSignal else CyanElectric
+    Surface(
+        modifier = Modifier
+            .height(pillHeight)
+            .clip(RoundedCornerShape(7.dp))
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    latestOnPressChange(true)
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) break
+                        }
+                    } finally {
+                        latestOnPressChange(false)
+                    }
+                }
+            }
+            .border(
+                1.dp,
+                if (held) holdAccent else ObsidianOutline.copy(alpha = 0.6f),
+                RoundedCornerShape(7.dp)
+            ),
+        color = if (held) holdAccent.copy(alpha = 0.24f) else ObsidianSurfaceElevated
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = fontSizeSp.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (held) holdAccent else TextSecondary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun HidModifierPill(
+    label: String,
+    modBit: Int,
+    active: Boolean,
+    pillHeight: Dp = 28.dp,
+    fontSizeSp: Float = 10f,
+    holdThresholdMs: Long = 220L
+) {
+    val latestActive by rememberUpdatedState(active)
+    Surface(
+        modifier = Modifier
+            .height(pillHeight)
+            .clip(RoundedCornerShape(7.dp))
+            .pointerInput(modBit, holdThresholdMs) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    val wasSticky = latestActive
+                    val downAt = System.currentTimeMillis()
+                    if (!wasSticky) {
+                        UhidBusEngine.setModifierHeld(modBit, true)
+                    }
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) break
+                        }
+                    } finally {
+                        val elapsed = System.currentTimeMillis() - downAt
+                        if (wasSticky || elapsed >= holdThresholdMs) {
+                            UhidBusEngine.setModifierHeld(modBit, false)
+                        }
+                    }
+                }
+            }
+            .border(
+                1.dp,
+                if (active) AmberPulse else ObsidianOutline.copy(alpha = 0.6f),
+                RoundedCornerShape(7.dp)
+            ),
+        color = if (active) AmberPulse.copy(alpha = 0.22f) else ObsidianSurfaceElevated
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = fontSizeSp.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (active) AmberPulse else TextSecondary,
                 maxLines = 1
@@ -996,11 +1357,14 @@ private fun HidToolbarPill(
 private fun HidToolbarIconPill(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     desc: String,
+    pillHeight: Dp = 28.dp,
+    uiScale: Float = 1.0f,
     onClick: () -> Unit
 ) {
+    val pillWidth = (32f * uiScale).coerceIn(28f, 44f).dp
     Surface(
         modifier = Modifier
-            .size(width = 32.dp, height = 28.dp)
+            .size(width = pillWidth, height = pillHeight)
             .clip(RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
             .border(1.dp, ObsidianOutline.copy(alpha = 0.6f), RoundedCornerShape(7.dp)),
@@ -1011,7 +1375,65 @@ private fun HidToolbarIconPill(
                 imageVector = icon,
                 contentDescription = desc,
                 tint = TextSecondary,
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size((15f * uiScale).coerceIn(13f, 21f).dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun HidToolbarHoldIconPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    desc: String,
+    held: Boolean = false,
+    pillHeight: Dp = 28.dp,
+    uiScale: Float = 1.0f,
+    longPressMs: Long = 400L,
+    onPressChange: (Boolean) -> Unit
+) {
+    val latestOnPressChange by rememberUpdatedState(onPressChange)
+    var longHeld by remember { mutableStateOf(false) }
+    LaunchedEffect(held, longPressMs) {
+        if (held) {
+            delay(longPressMs)
+            longHeld = true
+        } else {
+            longHeld = false
+        }
+    }
+    val holdAccent = if (longHeld) EmeraldSignal else CyanElectric
+    val pillWidth = (32f * uiScale).coerceIn(28f, 44f).dp
+    Surface(
+        modifier = Modifier
+            .size(width = pillWidth, height = pillHeight)
+            .clip(RoundedCornerShape(7.dp))
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    latestOnPressChange(true)
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) break
+                        }
+                    } finally {
+                        latestOnPressChange(false)
+                    }
+                }
+            }
+            .border(
+                1.dp,
+                if (held) holdAccent else ObsidianOutline.copy(alpha = 0.6f),
+                RoundedCornerShape(7.dp)
+            ),
+        color = if (held) holdAccent.copy(alpha = 0.24f) else ObsidianSurfaceElevated
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = desc,
+                tint = if (held) holdAccent else TextSecondary,
+                modifier = Modifier.size((15f * uiScale).coerceIn(13f, 21f).dp)
             )
         }
     }
@@ -1023,6 +1445,7 @@ private fun HidDeckKey(
     modifier: Modifier = Modifier,
     compact: Boolean,
     keyHeight: Dp = if (compact) 34.dp else 44.dp,
+    uiScale: Float = 1.0f,
     actionKey: Boolean = false,
     highlighted: Boolean = false,
     onClick: () -> Unit
@@ -1031,6 +1454,11 @@ private fun HidDeckKey(
         highlighted -> AmberPulse.copy(alpha = 0.24f)
         actionKey -> ObsidianSurfaceElevated
         else -> ObsidianSurfaceHigh
+    }
+    val baseFont = when {
+        actionKey -> if (compact) 11f else 13f
+        label == "space" -> if (compact) 11f else 12f
+        else -> if (compact) 14f else 17f
     }
     Surface(
         modifier = modifier
@@ -1047,11 +1475,7 @@ private fun HidDeckKey(
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = label,
-                fontSize = when {
-                    actionKey -> if (compact) 11.sp else 13.sp
-                    label == "space" -> if (compact) 11.sp else 12.sp
-                    else -> if (compact) 14.sp else 17.sp
-                },
+                fontSize = (baseFont * uiScale).coerceIn(10f, 22f).sp,
                 fontWeight = if (actionKey) FontWeight.SemiBold else FontWeight.Normal,
                 color = when {
                     highlighted -> AmberPulse
@@ -1066,34 +1490,195 @@ private fun HidDeckKey(
 }
 
 @Composable
-private fun HidDeckIconKey(
+private fun HidHoldDeckKey(
+    label: String,
+    modifier: Modifier = Modifier,
+    compact: Boolean,
+    keyHeight: Dp = if (compact) 34.dp else 44.dp,
+    uiScale: Float = 1.0f,
+    longPressMs: Long = 400L,
+    actionKey: Boolean = false,
+    held: Boolean = false,
+    onPressChange: (Boolean) -> Unit
+) {
+    val latestOnPressChange by rememberUpdatedState(onPressChange)
+    var longHeld by remember { mutableStateOf(false) }
+    LaunchedEffect(held, longPressMs) {
+        if (held) {
+            delay(longPressMs)
+            longHeld = true
+        } else {
+            longHeld = false
+        }
+    }
+    val holdAccent = if (longHeld) EmeraldSignal else CyanElectric
+    val bgColor = when {
+        held -> holdAccent.copy(alpha = 0.28f)
+        actionKey -> ObsidianSurfaceElevated
+        else -> ObsidianSurfaceHigh
+    }
+    val baseFont = when {
+        actionKey -> if (compact) 11f else 13f
+        label == "space" -> if (compact) 11f else 12f
+        else -> if (compact) 14f else 17f
+    }
+    Surface(
+        modifier = modifier
+            .height(keyHeight)
+            .clip(RoundedCornerShape(7.dp))
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    latestOnPressChange(true)
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) break
+                        }
+                    } finally {
+                        latestOnPressChange(false)
+                    }
+                }
+            }
+            .border(
+                width = 1.dp,
+                color = if (held) holdAccent else ObsidianOutline.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(7.dp)
+            ),
+        color = bgColor
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                fontSize = (baseFont * uiScale).coerceIn(10f, 22f).sp,
+                fontWeight = if (actionKey || held) FontWeight.SemiBold else FontWeight.Normal,
+                color = when {
+                    held -> holdAccent
+                    actionKey -> TextSecondary
+                    label == "space" -> TextMuted
+                    else -> TextPrimary
+                },
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun HidModifierIconKey(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    desc: String,
+    modBit: Int,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    compact: Boolean,
+    keyHeight: Dp = if (compact) 34.dp else 44.dp,
+    uiScale: Float = 1.0f,
+    holdThresholdMs: Long = 220L
+) {
+    val latestActive by rememberUpdatedState(active)
+    val iconSize = ((if (compact) 17f else 20f) * uiScale).coerceIn(15f, 26f).dp
+    Surface(
+        modifier = modifier
+            .height(keyHeight)
+            .clip(RoundedCornerShape(7.dp))
+            .pointerInput(modBit, holdThresholdMs) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    val wasSticky = latestActive
+                    val downAt = System.currentTimeMillis()
+                    if (!wasSticky) {
+                        UhidBusEngine.setModifierHeld(modBit, true)
+                    }
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) break
+                        }
+                    } finally {
+                        val elapsed = System.currentTimeMillis() - downAt
+                        if (wasSticky || elapsed >= holdThresholdMs) {
+                            UhidBusEngine.setModifierHeld(modBit, false)
+                        }
+                    }
+                }
+            }
+            .border(
+                width = 1.dp,
+                color = if (active) AmberPulse else ObsidianOutline.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(7.dp)
+            ),
+        color = if (active) AmberPulse.copy(alpha = 0.24f) else ObsidianSurfaceElevated
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = desc,
+                tint = if (active) AmberPulse else TextPrimary,
+                modifier = Modifier.size(iconSize)
+            )
+        }
+    }
+}
+
+@Composable
+private fun HidHoldDeckIconKey(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     desc: String,
     modifier: Modifier = Modifier,
     compact: Boolean,
     keyHeight: Dp = if (compact) 34.dp else 44.dp,
+    uiScale: Float = 1.0f,
+    longPressMs: Long = 400L,
     actionKey: Boolean = false,
-    highlighted: Boolean = false,
+    held: Boolean = false,
     accent: Boolean = false,
-    onClick: () -> Unit
+    onPressChange: (Boolean) -> Unit
 ) {
+    val latestOnPressChange by rememberUpdatedState(onPressChange)
+    var longHeld by remember { mutableStateOf(false) }
+    LaunchedEffect(held, longPressMs) {
+        if (held) {
+            delay(longPressMs)
+            longHeld = true
+        } else {
+            longHeld = false
+        }
+    }
+    val holdAccent = if (longHeld) EmeraldSignal else CyanElectric
     val bgColor = when {
+        held && accent -> EmeraldSignal
         accent -> CyanElectric
-        highlighted -> AmberPulse.copy(alpha = 0.24f)
+        held -> holdAccent.copy(alpha = 0.28f)
         actionKey -> ObsidianSurfaceElevated
         else -> ObsidianSurfaceHigh
     }
     val shape = if (accent) RoundedCornerShape(18.dp) else RoundedCornerShape(7.dp)
+    val iconSize = ((if (compact) 17f else 20f) * uiScale).coerceIn(15f, 26f).dp
     Surface(
         modifier = modifier
             .height(keyHeight)
             .clip(shape)
-            .clickable(onClick = onClick)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    latestOnPressChange(true)
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) break
+                        }
+                    } finally {
+                        latestOnPressChange(false)
+                    }
+                }
+            }
             .border(
                 width = 1.dp,
                 color = when {
+                    held && accent -> EmeraldSignal
                     accent -> CyanElectric
-                    highlighted -> AmberPulse
+                    held -> holdAccent
                     else -> ObsidianOutline.copy(alpha = 0.55f)
                 },
                 shape = shape
@@ -1106,10 +1691,10 @@ private fun HidDeckIconKey(
                 contentDescription = desc,
                 tint = when {
                     accent -> ObsidianBg
-                    highlighted -> AmberPulse
+                    held -> holdAccent
                     else -> TextPrimary
                 },
-                modifier = Modifier.size(if (compact) 17.dp else 20.dp)
+                modifier = Modifier.size(iconSize)
             )
         }
     }

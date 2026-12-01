@@ -147,6 +147,7 @@ class FloatingTrackpadService : Service() {
         screenHeightDp = screenHeightPx / density
         isLandscape = screenWidthPx > screenHeightPx
         UhidBusEngine.updateGuiderBounds(screenWidthPx, screenHeightPx)
+        UhidBusEngine.syncFromAndroidContext(this, applySensitivityIfSynced = true)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -367,13 +368,17 @@ class FloatingTrackpadService : Service() {
                         VirtualKeyboardDeck(
                             visible = shouldShowKeyboard,
                             activeModifiersMask = state.activeModifiersMask,
+                            activeHeldKeys = state.activeHeldKeys,
+                            lastHoldDurationMs = state.lastHoldDurationMs,
                             compact = isLandscape,
                             dockedBottom = true,
+                            sizePreset = state.sizePreset,
+                            nativeConfig = state.nativeConfig,
                             showQuickTextInput = false,
                             onDismissKeyboard = { UhidBusEngine.setVirtualKeyboardOpen(false) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .widthIn(max = 920.dp)
+                                .widthIn(max = (920f * state.sizePreset.uiScale).coerceIn(780f, 1120f).dp)
                         )
                     }
                 }
@@ -480,12 +485,13 @@ private fun FloatingTrackpadCard(
         return
     }
 
+    val scale = state.sizePreset.uiScale
     val cardWidthDp = if (isLandscape) {
-        (screenWidthDp * 0.48f).coerceIn(310f, 420f)
+        (screenWidthDp * 0.48f * scale).coerceIn(290f, (screenWidthDp * 0.72f).coerceAtLeast(320f))
     } else {
-        (screenWidthDp * 0.88f).coerceIn(290f, 360f)
+        (screenWidthDp * 0.88f * scale).coerceIn(280f, (screenWidthDp * 0.96f).coerceAtLeast(320f))
     }
-    val maxCardHeightDp = (screenHeightDp * 0.62f).coerceAtLeast(190f)
+    val maxCardHeightDp = (screenHeightDp * 0.68f).coerceAtLeast(190f)
 
     Surface(
         modifier = Modifier
@@ -567,10 +573,14 @@ private fun FloatingTrackpadCard(
                 lastReportHex = state.lastReportHex,
                 compact = true,
                 heightDp = if (isLandscape) {
-                    (screenHeightDp * 0.34f).coerceIn(104f, 150f).dp
+                    (screenHeightDp * 0.34f * scale).coerceIn(96f, 190f).dp
                 } else {
-                    142.dp
+                    state.sizePreset.floatingTrackpadHeightDp.dp
                 },
+                sizePreset = state.sizePreset,
+                nativeConfig = state.nativeConfig,
+                longPressToHoldEnabled = state.trackpadLongPressEnabled,
+                twoClickSwipeEnabled = state.twoClickSwipeEnabled,
                 testTagName = "floating_overlay_trackpad"
             )
 
@@ -578,7 +588,8 @@ private fun FloatingTrackpadCard(
                 activeButtonsMask = state.activeButtonsMask,
                 keyboardOpen = state.virtualKeyboardOpen,
                 onToggleKeyboard = { UhidBusEngine.toggleVirtualKeyboard() },
-                compact = true
+                compact = true,
+                sizePreset = state.sizePreset
             )
         }
     }

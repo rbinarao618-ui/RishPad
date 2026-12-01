@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.uhid.HidKeyCodes
+import com.example.uhid.InputSizePreset
 import com.example.uhid.UhidBusEngine
 import com.example.uhid.UhidBusState
 import com.example.uhid.UhidBusType
@@ -74,6 +75,11 @@ fun UhidTelemetryScreen(
     onAccelerationChange: (Boolean) -> Unit,
     onNaturalScrollChange: (Boolean) -> Unit,
     onBusTypeChange: (UhidBusType) -> Unit,
+    onSizePresetChange: (InputSizePreset) -> Unit = {},
+    onSyncNativeApiChange: (Boolean) -> Unit = {},
+    onSyncNativeApiNow: () -> Unit = {},
+    onTrackpadLongPressChange: (Boolean) -> Unit = {},
+    onTwoClickSwipeChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -310,6 +316,167 @@ fun UhidTelemetryScreen(
                                     checkedThumbColor = ObsidianBg,
                                     checkedTrackColor = EmeraldSignal
                                 )
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Trackpad Long-Press Hold LMB (Gaming)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextSecondary
+                                )
+                                Text(
+                                    text = "Press & hold trackpad for any duration · Keys & LMB/MMB/RMB hold natively",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted
+                                )
+                            }
+                            Switch(
+                                checked = uhidState.trackpadLongPressEnabled,
+                                onCheckedChange = onTrackpadLongPressChange,
+                                modifier = Modifier.testTag("trackpad_longpress_switch"),
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = ObsidianBg,
+                                    checkedTrackColor = EmeraldSignal
+                                )
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Two-Click (Double-Tap) to Swipe",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextSecondary
+                                )
+                                Text(
+                                    text = "Double-tap & slide within native double-tap timeout to swipe/drag with LMB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted
+                                )
+                            }
+                            Switch(
+                                checked = uhidState.twoClickSwipeEnabled,
+                                onCheckedChange = onTwoClickSwipeChange,
+                                modifier = Modifier.testTag("two_click_swipe_switch"),
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = ObsidianBg,
+                                    checkedTrackColor = CyanElectric
+                                )
+                            )
+                        }
+
+                        HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.6f))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "SIZE & DPI SCALING MODE",
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanElectric
+                            )
+                            Text(
+                                text = "${uhidState.sizePreset.uiScale}x UI · ${uhidState.sizePreset.dpiGainMultiplier}x DPI",
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            InputSizePreset.entries.forEach { preset ->
+                                val selected = preset == uhidState.sizePreset
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onSizePresetChange(preset) }
+                                        .testTag("size_preset_${preset.name.lowercase()}")
+                                        .border(
+                                            1.dp,
+                                            if (selected) CyanElectric else ObsidianOutline,
+                                            RoundedCornerShape(10.dp)
+                                        ),
+                                    color = if (selected) CyanElectric.copy(alpha = 0.16f) else ObsidianSurfaceElevated
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = preset.label,
+                                            fontFamily = JetBrainsMonoFamily,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) CyanElectric else TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Sync Normal Config to Native Android APIs",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextSecondary
+                                )
+                                val nc = uhidState.nativeConfig
+                                Text(
+                                    text = "${nc.densityDpi}dpi (${nc.smallestWidthDp}sw) · slop ${nc.touchSlopPx.toInt()}px · hold ${nc.longPressTimeoutMs}ms · 2x ${nc.doubleTapTimeoutMs}ms · ptr ${nc.systemPointerSpeed}",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.sp,
+                                    color = TextMuted
+                                )
+                            }
+                            Switch(
+                                checked = uhidState.syncNativeApiConfig,
+                                onCheckedChange = onSyncNativeApiChange,
+                                modifier = Modifier.testTag("sync_native_api_switch"),
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = ObsidianBg,
+                                    checkedTrackColor = CyanElectric
+                                )
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = onSyncNativeApiNow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(38.dp)
+                                .testTag("reset_native_api_button"),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = ObsidianSurfaceHigh,
+                                contentColor = CyanElectric
+                            )
+                        ) {
+                            Text(
+                                text = "Re-Sync DisplayMetrics & ViewConfiguration Now",
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall
                             )
                         }
 

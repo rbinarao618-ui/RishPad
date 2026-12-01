@@ -70,6 +70,7 @@ object UhidKernelDaemon {
     private var cursorY = 960f
     private var prevButtons = 0
     private var downTime = 0L
+    private val injectedHeldKeys = mutableMapOf<Int, Long>()
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -529,24 +530,19 @@ object UhidKernelDaemon {
     private fun injectKeyboardReport(report: DecodedKeyboardReport) {
         val now = SystemClock.uptimeMillis()
         val meta = HidKeyCodes.toAndroidMetaState(report.modifierMask)
-        for (usage in report.keyCodes) {
-            val keyCode = HidKeyCodes.toAndroidKeyCode(usage)
-            if (keyCode != KeyEvent.KEYCODE_UNKNOWN) {
-                val down = KeyEvent(
-                    now,
-                    now,
-                    KeyEvent.ACTION_DOWN,
-                    keyCode,
-                    0,
-                    meta,
-                    KeyCharacterMap.VIRTUAL_KEYBOARD,
-                    0,
-                    0,
-                    InputDevice.SOURCE_KEYBOARD
-                )
+        val targetKeyCodes = report.keyCodes
+            .map { HidKeyCodes.toAndroidKeyCode(it) }
+            .filter { it != KeyEvent.KEYCODE_UNKNOWN }
+            .toSet()
+
+        synchronized(inputLock) {
+            // Release keys no longer present in the HID report after holding for any duration
+            val released = injectedHeldKeys.keys.filter { it !in targetKeyCodes }
+            for (keyCode in released) {
+                val keyDownTime = injectedHeldKeys.remove(keyCode) ?: now
                 val up = KeyEvent(
+                    keyDownTime,
                     now,
-                    now + 12,
                     KeyEvent.ACTION_UP,
                     keyCode,
                     0,
@@ -556,8 +552,27 @@ object UhidKernelDaemon {
                     0,
                     InputDevice.SOURCE_KEYBOARD
                 )
-                injectEvent(down)
                 injectEvent(up)
+            }
+
+            // Press newly held keys and keep them down until a later report releases them
+            for (keyCode in targetKeyCodes) {
+                if (!injectedHeldKeys.containsKey(keyCode)) {
+                    injectedHeldKeys[keyCode] = now
+                    val down = KeyEvent(
+                        now,
+                        now,
+                        KeyEvent.ACTION_DOWN,
+                        keyCode,
+                        0,
+                        meta,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD,
+                        0,
+                        0,
+                        InputDevice.SOURCE_KEYBOARD
+                    )
+                    injectEvent(down)
+                }
             }
         }
     }

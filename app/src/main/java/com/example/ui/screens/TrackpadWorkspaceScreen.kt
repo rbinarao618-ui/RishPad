@@ -120,7 +120,7 @@ fun TrackpadWorkspaceScreen(
                 if (isLandscape) {
                     val leftScrollState = rememberScrollState()
                     val rightScrollState = rememberScrollState()
-                    val landscapeTrackpadHeight = (maxHeight * 0.48f).coerceIn(120.dp, 200.dp)
+                    val landscapeTrackpadHeight = (maxHeight * 0.48f * uhidState.sizePreset.uiScale).coerceIn(115.dp, 250.dp)
 
                     Row(
                         modifier = Modifier
@@ -217,7 +217,7 @@ fun TrackpadWorkspaceScreen(
 
                             TrackpadAndMouseBarSection(
                                 uhidState = uhidState,
-                                trackpadHeight = 200.dp,
+                                trackpadHeight = uhidState.sizePreset.inAppTrackpadHeightDp.dp,
                                 compact = false
                             )
                         }
@@ -233,13 +233,17 @@ fun TrackpadWorkspaceScreen(
                 VirtualKeyboardDeck(
                     visible = uhidState.virtualKeyboardOpen,
                     activeModifiersMask = uhidState.activeModifiersMask,
+                    activeHeldKeys = uhidState.activeHeldKeys,
+                    lastHoldDurationMs = uhidState.lastHoldDurationMs,
                     compact = isLandscape,
                     dockedBottom = true,
+                    sizePreset = uhidState.sizePreset,
+                    nativeConfig = uhidState.nativeConfig,
                     showQuickTextInput = true,
                     onDismissKeyboard = { UhidBusEngine.setVirtualKeyboardOpen(false) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 920.dp)
+                        .widthIn(max = (920f * uhidState.sizePreset.uiScale).coerceIn(780f, 1120f).dp)
                 )
             }
         }
@@ -691,14 +695,19 @@ private fun GuiderStageSection(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = if (uhidState.typedBuffer.isEmpty()) {
-                                "HID KBD > tap Keys below to type"
-                            } else {
-                                "HID KBD > ${uhidState.typedBuffer}"
+                            text = when {
+                                uhidState.activeHeldKeys.isNotEmpty() ->
+                                    "HOLDING: ${uhidState.lastKeyLabel}"
+                                uhidState.typedBuffer.isEmpty() ->
+                                    "HID KBD > tap Keys below to type"
+                                uhidState.lastHoldDurationMs > 0L ->
+                                    "HID KBD (${uhidState.lastHoldDurationMs}ms) > ${uhidState.typedBuffer}"
+                                else ->
+                                    "HID KBD > ${uhidState.typedBuffer}"
                             },
                             fontFamily = JetBrainsMonoFamily,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (uhidState.typedBuffer.isEmpty()) TextMuted else EmeraldSignal,
+                            color = if (uhidState.typedBuffer.isEmpty() && uhidState.activeHeldKeys.isEmpty()) TextMuted else EmeraldSignal,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
@@ -753,6 +762,10 @@ private fun TrackpadAndMouseBarSection(
                 lastReportHex = uhidState.lastReportHex,
                 compact = compact,
                 heightDp = trackpadHeight,
+                sizePreset = uhidState.sizePreset,
+                nativeConfig = uhidState.nativeConfig,
+                longPressToHoldEnabled = uhidState.trackpadLongPressEnabled,
+                twoClickSwipeEnabled = uhidState.twoClickSwipeEnabled,
                 testTagName = "in_app_trackpad_surface"
             )
 
@@ -760,7 +773,8 @@ private fun TrackpadAndMouseBarSection(
                 activeButtonsMask = uhidState.activeButtonsMask,
                 keyboardOpen = uhidState.virtualKeyboardOpen,
                 onToggleKeyboard = { UhidBusEngine.toggleVirtualKeyboard() },
-                compact = compact
+                compact = compact,
+                sizePreset = uhidState.sizePreset
             )
         }
     }
