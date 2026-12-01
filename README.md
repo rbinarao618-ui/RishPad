@@ -75,6 +75,25 @@ don't blame me blame the ai for the Wireless Debugging problem, if you can do it
 
 and then use [LADB](https://github.com/tytydraco/ladb)
 
+## Choose LADB versions
+| Github | Play Store |
+| :--: | :--: |
+| [LADB](https://github.com/tytydraco/ladb) | [LADB](https://play.google.com/store/apps/details?id=com.draco.ladb)
+
+
+I am not the owner of LADB these are just the links
+all right to their uhm...
+**Respected owners**
+***all of them are the goats of local adb 🥹***
+
+don't read this if you don't want to
+ik your a lazy rea-
+no that was offensive
+
+wait hold on imma call you a **very great reader**
+and this isn't sarcasm bruv
+I don't do sarcasm it's my enemy
+
 ## tip when setting this up (set by owner)
 
 Turn on your WiFi when setting up thedjchi's shizuku fork and then after the pairing process turn it off
