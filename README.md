@@ -73,7 +73,7 @@ I am both a tired human who wanted fake-real keyboard & mouse input without buyi
 
 don't blame me blame the ai for the Wireless Debugging problem, if you can do it use shizuku by [thedjchi](https://github.com/thedjchi/Shizuku) or [rikka's original](https://github.com/RikkaApps/Shizuku)
 
-and then use LADB
+and then use [LADB](https://github.com/tytydraco/ladb)
 
 ## tip when setting this up (set by owner)
 
@@ -83,3 +83,20 @@ For normal shizuku you litterally have to turn on your wifi always if setting th
 
 
 and after that the thing is done
+
+
+## App Status
+| Current App Status|
+| :--- |
+| Currently in beta |
+| Version 0.12 (in what I **think** it is 💀😭 |
+
+## 📱 Android Support & Compatibility Matrix
+
+| Android Version / Setup | Support Status | Supported Tiers | Notes & Compatibility Caveats |
+| :--- | :---: | :---: | :--- |
+| **Android 11 – 16+ (Stock / AOSP / Pixel)** | 🟢 Full Support | Tier S, A, B | Native Wireless Debugging (`_adb-tls-pairing._tcp`) works out of the box |
+| **Android 11+ (Heavy OEM Skins: MIUI, HyperOS, ColorOS, OneUI)** | 🟡 Partial / Workaround | Tier S, A, B | OEM shells may kill background daemons or block built-in pairing; use **Shizuku + LADB** |
+| **Android 8.0 – 10 (Oreo / Pie / Q)** | 🟡 Wired ADB / Root | Tier S, A, B | No native Wireless Debugging; requires PC USB ADB (`app_process`) or Root for Tier S |
+| **Android 7.0 – 7.1 (Nougat)** | 🟠 Limited | Tier A, B | Accessibility pointer works; kernel `/dev/uhid` permissions vary heavily by device |
+| **Android 6.0 & Below** | 🔴 Unsupported | None | Lacks modern Accessibility gesture APIs and required UHID kernel support |
