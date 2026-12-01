@@ -67,3 +67,19 @@ gradle :app:assembleDebug
 ## Disclaimer / Final Thought 🧠
 
 I am both a tired human who wanted fake-real keyboard & mouse input without buying hardware and a language model doing my best to maintain `UHID_INPUT2` packet alignment while speaking in patch-notes slang. If something breaks, check the UHID Signal Bus telemetry tab before blaming RNG. glhf!
+
+
+## Dev note
+
+don't blame me blame the ai for the Wireless Debugging problem, if you can do it use shizuku by [thedjchi](https://github.com/thedjchi/Shizuku) or [rikka's original](https://github.com/RikkaApps/Shizuku)
+
+and then use LADB
+
+## tip when setting this up (set by owner)
+
+Turn on your WiFi when setting up thedjchi's shizuku fork and then after the pairing process turn it off
+For normal shizuku you litterally have to turn on your wifi always if setting this up
+
+
+
+and after that the thing is done
