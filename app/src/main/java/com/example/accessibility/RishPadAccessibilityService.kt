@@ -136,6 +136,80 @@ class RishPadAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun maxSupportedTouchFingers(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            GestureDescription.getMaxStrokeCount().coerceIn(1, 10)
+        } else {
+            1
+        }
+
+    fun performMultiFingerTap(pointsPx: List<Pair<Float, Float>>, onComplete: (() -> Unit)? = null) {
+        performMultiFingerGestures(
+            paths = pointsPx.map { listOf(it) },
+            durationMs = 45L,
+            onComplete = onComplete
+        )
+    }
+
+    fun performMultiFingerGestures(
+        paths: List<List<Pair<Float, Float>>>,
+        durationMs: Long = 175L,
+        onComplete: (() -> Unit)? = null
+    ) {
+        val limit = maxSupportedTouchFingers()
+        val nonEmpty = paths.filter { it.isNotEmpty() }.take(limit)
+        if (nonEmpty.isEmpty()) {
+            onComplete?.invoke()
+            return
+        }
+        var anyMoved = false
+        val strokePaths = ArrayList<Pair<Path, Float>>(nonEmpty.size)
+        for (pts in nonEmpty) {
+            val sx = clampX(pts.first().first)
+            val sy = clampY(pts.first().second)
+            val path = Path().apply { moveTo(sx, sy) }
+            var totalDist = 0f
+            var prevX = sx
+            var prevY = sy
+            val stride = (pts.size / 14).coerceAtLeast(1)
+            for (idx in 1 until pts.size) {
+                val isLast = idx == pts.size - 1
+                if (!isLast && idx % stride != 0) continue
+                val nx = clampX(pts[idx].first)
+                val ny = clampY(pts[idx].second)
+                val segDist = kotlin.math.hypot((nx - prevX).toDouble(), (ny - prevY).toDouble()).toFloat()
+                if (segDist >= 2f) {
+                    path.lineTo(nx, ny)
+                    totalDist += segDist
+                    prevX = nx
+                    prevY = ny
+                }
+            }
+            if (totalDist >= 6f) anyMoved = true
+            strokePaths.add(path to totalDist)
+        }
+
+        val resolvedDuration = if (anyMoved) durationMs.coerceIn(65L, 650L) else 45L
+        val builder = GestureDescription.Builder()
+        strokePaths.forEach { (p, _) ->
+            builder.addStroke(GestureDescription.StrokeDescription(p, 0L, resolvedDuration))
+        }
+        val callback = if (onComplete != null) {
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) = onComplete()
+                override fun onCancelled(gestureDescription: GestureDescription?) = onComplete()
+            }
+        } else {
+            null
+        }
+        val dispatched = runCatching {
+            dispatchGesture(builder.build(), callback, mainHandler)
+        }.getOrDefault(false)
+        if (!dispatched) {
+            onComplete?.invoke()
+        }
+    }
+
     fun performSwipe(
         startX: Float,
         startY: Float,

@@ -81,6 +81,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 UhidBusEngine.setBusType(settings.busType)
                 UhidBusEngine.setTrackpadLongPressEnabled(settings.trackpadLongPressEnabled)
                 UhidBusEngine.setTwoClickSwipeEnabled(settings.twoClickSwipeEnabled)
+                UhidBusEngine.setMultiTouchModeEnabled(settings.multiTouchModeEnabled)
             }
         }
     }
@@ -247,6 +248,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateTwoClickSwipe(enabled: Boolean) {
         UhidBusEngine.setTwoClickSwipeEnabled(enabled)
         viewModelScope.launch { prefsRepo.setTwoClickSwipeEnabled(enabled) }
+    }
+
+    fun updateMultiTouchMode(enabled: Boolean) {
+        UhidBusEngine.setMultiTouchModeEnabled(enabled)
+        viewModelScope.launch { prefsRepo.setMultiTouchModeEnabled(enabled) }
     }
 
     fun showBanner(message: String?) {

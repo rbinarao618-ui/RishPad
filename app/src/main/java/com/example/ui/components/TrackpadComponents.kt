@@ -57,6 +57,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -91,6 +92,7 @@ import com.example.R
 import com.example.uhid.HidKeyCodes
 import com.example.uhid.InputSizePreset
 import com.example.uhid.NativeApiConfig
+import com.example.uhid.TouchContact
 import com.example.uhid.UhidBusEngine
 import com.example.uhid.UhidProtocol
 import com.example.ui.theme.AmberPulse
@@ -111,9 +113,24 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private val FingerPalette = listOf(
+    CyanElectric,
+    EmeraldSignal,
+    AmberPulse,
+    Color(0xFFA78BFA),
+    Color(0xFFF472B6),
+    Color(0xFF38BDF8),
+    Color(0xFFA3E635),
+    Color(0xFFFB923C),
+    Color(0xFF2DD4BF),
+    Color(0xFFF87171)
+)
+
 /**
- * Precision capacitive trackpad surface that emits relative delta & scroll gestures
- * directly into UhidBusEngine as real struct uhid_event UHID_INPUT2 packets.
+ * Precision 10-finger capacitive trackpad & multi-touch digitizer surface.
+ * Supports up to 10 simultaneous fingers:
+ * - Standard mode: 1F cursor + LMB tap/long-press/2-click swipe, 2F scroll + RMB, 3F..10F HID multitouch & MMB chord
+ * - 10F Touch mode: Full 1..10 finger simultaneous touch contacts streamed to UHID Report ID 0x03 / Android touch injection
  */
 @Composable
 fun VirtualTrackpadSurface(
@@ -126,14 +143,16 @@ fun VirtualTrackpadSurface(
     nativeConfig: NativeApiConfig = NativeApiConfig(),
     longPressToHoldEnabled: Boolean = true,
     twoClickSwipeEnabled: Boolean = true,
+    multiTouchModeEnabled: Boolean = false,
     modifier: Modifier = Modifier,
     testTagName: String = "virtual_trackpad_surface"
 ) {
     val cdText = stringResource(R.string.cd_trackpad_surface)
-    var activePointerPos by remember { mutableStateOf<Offset?>(null) }
+    val activeTouches = remember { mutableStateMapOf<Int, Offset>() }
+    val fingerTrails = remember { mutableStateMapOf<Int, List<Offset>>() }
     var holdBadgeActive by remember { mutableStateOf(false) }
     var holdBadgeText by remember { mutableStateOf("HOLDING LMB (ANY DURATION)") }
-    val trailPoints = remember { mutableStateListOf<Offset>() }
+    var liveFingerCount by remember { mutableIntStateOf(0) }
     var lastTapTimeMs by remember { mutableStateOf(0L) }
     val resolvedHeight = heightDp ?: (if (compact) sizePreset.floatingTrackpadHeightDp.dp else sizePreset.inAppTrackpadHeightDp.dp)
     val touchSlop = nativeConfig.touchSlopPx.coerceAtLeast(16f)
@@ -163,6 +182,7 @@ fun VirtualTrackpadSurface(
 
     val borderColor = when {
         holdBadgeActive -> EmeraldSignal
+        multiTouchModeEnabled -> Color(0xFFA78BFA)
         transparentScreenMode -> CyanElectric.copy(alpha = 0.42f)
         else -> ObsidianOutline
     }
@@ -172,13 +192,22 @@ fun VirtualTrackpadSurface(
             .clip(surfaceShape)
             .then(backgroundModifier)
             .border(
-                width = if (transparentScreenMode) 1.5.dp else 1.dp,
+                width = if (transparentScreenMode || multiTouchModeEnabled) 1.5.dp else 1.dp,
                 color = borderColor,
                 shape = surfaceShape
             )
             .testTag(testTagName)
             .semantics { contentDescription = cdText }
-            .pointerInput(isScreenPadOverlay, longPressToHoldEnabled, twoClickSwipeEnabled, touchSlop, doubleTapMs, tapMaxMs, longPressMs) {
+            .pointerInput(
+                isScreenPadOverlay,
+                multiTouchModeEnabled,
+                longPressToHoldEnabled,
+                twoClickSwipeEnabled,
+                touchSlop,
+                doubleTapMs,
+                tapMaxMs,
+                longPressMs
+            ) {
                 coroutineScope {
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
@@ -193,7 +222,9 @@ fun VirtualTrackpadSurface(
 
                         val downTime = System.currentTimeMillis()
                         val tapDeltaMs = downTime - lastTapTimeMs
-                        val isDoubleTapDrag = twoClickSwipeEnabled && tapDeltaMs in 60L..doubleTapMs
+                        val isDoubleTapDrag = !multiTouchModeEnabled &&
+                            twoClickSwipeEnabled &&
+                            tapDeltaMs in 60L..doubleTapMs
                         var engagedDragHold = false
                         if (isDoubleTapDrag) {
                             UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, true)
@@ -202,16 +233,53 @@ fun VirtualTrackpadSurface(
                             holdBadgeText = "2-CLICK SWIPE (LMB HOLD)"
                         }
 
+                        val pointerIdToSlot = LinkedHashMap<Long, Int>(UhidProtocol.MAX_MULTITOUCH_FINGERS)
+                        val recordedPaths = LinkedHashMap<Int, MutableList<TouchContact>>(UhidProtocol.MAX_MULTITOUCH_FINGERS)
+                        val lastSeenContact = LinkedHashMap<Int, TouchContact>(UhidProtocol.MAX_MULTITOUCH_FINGERS)
+                        val usedSlots = BooleanArray(UhidProtocol.MAX_MULTITOUCH_FINGERS)
+                        val maxW = (size.width - 1).coerceAtLeast(1).toFloat()
+                        val maxH = (size.height - 1).coerceAtLeast(1).toFloat()
+
+                        fun assignSlot(pointerId: Long): Int? {
+                            pointerIdToSlot[pointerId]?.let { return it }
+                            for (slot in 0 until UhidProtocol.MAX_MULTITOUCH_FINGERS) {
+                                if (!usedSlots[slot]) {
+                                    usedSlots[slot] = true
+                                    pointerIdToSlot[pointerId] = slot
+                                    return slot
+                                }
+                            }
+                            return null
+                        }
+
+                        fun toContact(slot: Int, pos: Offset, down: Boolean): TouchContact =
+                            TouchContact(
+                                slotId = slot,
+                                tipDown = down,
+                                normX = (pos.x / maxW).coerceIn(0f, 1f),
+                                normY = (pos.y / maxH).coerceIn(0f, 1f)
+                            )
+
+                        val firstSlot = assignSlot(firstDown.id.value) ?: 0
+                        activeTouches.clear()
+                        fingerTrails.clear()
+                        activeTouches[firstSlot] = firstDown.position
+                        fingerTrails[firstSlot] = listOf(firstDown.position)
+                        val firstContact = toContact(firstSlot, firstDown.position, down = true)
+                        lastSeenContact[firstSlot] = firstContact
+                        recordedPaths[firstSlot] = mutableListOf(firstContact)
+                        liveFingerCount = 1
+
+                        if (multiTouchModeEnabled) {
+                            UhidBusEngine.dispatchMultitouchContacts(listOf(firstContact), forceTelemetry = true)
+                        }
+
                         var totalTravel = 0f
                         var maxPointers = 1
                         var prevPointerCount = 1
                         var lastCentroid = firstDown.position
-                        var lastTrailAnchor = firstDown.position
-                        activePointerPos = firstDown.position
-                        trailPoints.clear()
-                        trailPoints.add(firstDown.position)
 
-                        val longPressJob = if (!engagedDragHold && longPressToHoldEnabled) {
+                        val longPressJob = if (!multiTouchModeEnabled && !engagedDragHold && longPressToHoldEnabled) {
                             launch {
                                 delay(longPressMs)
                                 if (totalTravel < touchSlop && maxPointers == 1) {
@@ -228,77 +296,140 @@ fun VirtualTrackpadSurface(
                         try {
                             while (true) {
                                 val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed && it.type != PointerType.Mouse }
+                                val pressed = event.changes
+                                    .filter { it.pressed && it.type != PointerType.Mouse }
+                                    .take(UhidProtocol.MAX_MULTITOUCH_FINGERS)
                                 if (pressed.isEmpty()) break
 
                                 maxPointers = maxOf(maxPointers, pressed.size)
+                                liveFingerCount = pressed.size
                                 if (maxPointers > 1) {
                                     longPressJob?.cancel()
                                 }
+
+                                val currentIds = HashSet<Long>(pressed.size)
+                                pressed.forEach { currentIds.add(it.id.value) }
+
+                                // Release lifted pointer slots so up to 10 dynamic fingers can swap cleanly
+                                val liftedIter = pointerIdToSlot.entries.iterator()
+                                while (liftedIter.hasNext()) {
+                                    val entry = liftedIter.next()
+                                    if (entry.key !in currentIds) {
+                                        usedSlots[entry.value] = false
+                                        activeTouches.remove(entry.value)
+                                        liftedIter.remove()
+                                    }
+                                }
+
+                                val currentContacts = ArrayList<TouchContact>(pressed.size)
+                                for (change in pressed) {
+                                    val slot = assignSlot(change.id.value) ?: continue
+                                    val pos = change.position
+                                    activeTouches[slot] = pos
+                                    val trail = fingerTrails[slot].orEmpty()
+                                    val lastPt = trail.lastOrNull()
+                                    if (lastPt == null || hypot(pos.x - lastPt.x, pos.y - lastPt.y) >= 10f) {
+                                        fingerTrails[slot] = (trail + pos).takeLast(10)
+                                    }
+                                    val contact = toContact(slot, pos, down = true)
+                                    currentContacts.add(contact)
+                                    lastSeenContact[slot] = contact
+                                    val pathList = recordedPaths.getOrPut(slot) { mutableListOf() }
+                                    val prevSample = pathList.lastOrNull()
+                                    if (prevSample == null ||
+                                        hypot((contact.normX - prevSample.normX) * maxW, (contact.normY - prevSample.normY) * maxH) >= 5f
+                                    ) {
+                                        pathList.add(contact)
+                                    }
+                                }
+
                                 val centroid = if (pressed.size == 1) {
                                     pressed[0].position
                                 } else {
                                     pressed.fold(Offset.Zero) { acc, c -> acc + c.position } / pressed.size.toFloat()
                                 }
-                                // Re-anchor centroid when finger count transitions (1 -> 2 or 2 -> 1) so 2-finger scroll never jumps
-                                if (pressed.size != prevPointerCount) {
+
+                                if (multiTouchModeEnabled) {
+                                    UhidBusEngine.dispatchMultitouchContacts(currentContacts)
+                                } else {
+                                    if (pressed.size != prevPointerCount) {
+                                        lastCentroid = centroid
+                                        prevPointerCount = pressed.size
+                                        if (pressed.size >= 3) {
+                                            UhidBusEngine.dispatchMultitouchContacts(currentContacts, forceTelemetry = true)
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                        continue
+                                    }
+                                    val delta = centroid - lastCentroid
+                                    if (pressed.any { it.positionChanged() } && (delta.x != 0f || delta.y != 0f)) {
+                                        totalTravel += hypot(delta.x, delta.y)
+                                        if (!engagedDragHold && totalTravel >= touchSlop) {
+                                            longPressJob?.cancel()
+                                        }
+                                        when {
+                                            pressed.size >= 3 -> UhidBusEngine.dispatchMultitouchContacts(currentContacts)
+                                            pressed.size == 2 -> UhidBusEngine.dispatchScrollDelta(delta.x, delta.y)
+                                            else -> UhidBusEngine.dispatchTrackpadDelta(delta.x, delta.y)
+                                        }
+                                    }
                                     lastCentroid = centroid
-                                    prevPointerCount = pressed.size
-                                    activePointerPos = centroid
-                                    event.changes.forEach { it.consume() }
-                                    continue
-                                }
-                                val delta = centroid - lastCentroid
-
-                                if (pressed.any { it.positionChanged() } && (delta.x != 0f || delta.y != 0f)) {
-                                    totalTravel += hypot(delta.x, delta.y)
-                                    if (!engagedDragHold && totalTravel >= touchSlop) {
-                                        longPressJob?.cancel()
-                                    }
-                                    if (pressed.size >= 2) {
-                                        UhidBusEngine.dispatchScrollDelta(delta.x, delta.y)
-                                    } else {
-                                        UhidBusEngine.dispatchTrackpadDelta(delta.x, delta.y)
-                                    }
-                                    activePointerPos = centroid
-                                    if (hypot(centroid.x - lastTrailAnchor.x, centroid.y - lastTrailAnchor.y) >= 10f) {
-                                        trailPoints.add(centroid)
-                                        if (trailPoints.size > 12) trailPoints.removeAt(0)
-                                        lastTrailAnchor = centroid
-                                    }
                                 }
 
-                                lastCentroid = centroid
                                 event.changes.forEach { it.consume() }
                             }
                         } finally {
                             longPressJob?.cancel()
                             val elapsed = System.currentTimeMillis() - downTime
-                            if (engagedDragHold) {
+                            val hadMultiTouchPackets = multiTouchModeEnabled || maxPointers >= 3
+                            if (hadMultiTouchPackets) {
+                                val releaseFrame = lastSeenContact.values.map { it.copy(tipDown = false) }
+                                UhidBusEngine.dispatchMultitouchContacts(releaseFrame, forceTelemetry = true)
+                            }
+
+                            if (multiTouchModeEnabled) {
+                                if (isScreenPadOverlay && !UhidBusEngine.isSelfTapSuppressed()) {
+                                    UhidBusEngine.replayScreenPadMultitouch(
+                                        fingerPaths = recordedPaths.values.toList(),
+                                        durationMs = elapsed.coerceIn(65L, 650L)
+                                    )
+                                }
+                            } else if (engagedDragHold) {
                                 UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, false)
                                 lastTapTimeMs = 0L
                                 if (isScreenPadOverlay) {
                                     UhidBusEngine.onScreenPadGestureEnded()
                                 }
                             } else if (totalTravel < touchSlop && elapsed < tapMaxMs && !UhidBusEngine.isSelfTapSuppressed()) {
-                                if (isScreenPadOverlay) {
-                                    UhidBusEngine.onScreenPadGestureEnded()
-                                }
-                                if (maxPointers >= 2) {
-                                    UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_RIGHT)
+                                if (maxPointers >= 4 && isScreenPadOverlay) {
+                                    UhidBusEngine.replayScreenPadMultitouch(
+                                        fingerPaths = recordedPaths.values.toList(),
+                                        durationMs = 45L
+                                    )
                                 } else {
-                                    UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_LEFT)
-                                    lastTapTimeMs = System.currentTimeMillis()
+                                    if (isScreenPadOverlay) {
+                                        UhidBusEngine.onScreenPadGestureEnded()
+                                    }
+                                    when {
+                                        maxPointers == 3 -> UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_MIDDLE)
+                                        maxPointers == 2 -> UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_RIGHT)
+                                        else -> {
+                                            UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_LEFT)
+                                            lastTapTimeMs = System.currentTimeMillis()
+                                        }
+                                    }
                                 }
                             } else if (isScreenPadOverlay) {
                                 UhidBusEngine.onScreenPadGestureEnded()
                             }
+
                             if (isScreenPadOverlay) {
                                 UhidBusEngine.setScreenPadTouchActive(false)
                             }
                             holdBadgeActive = false
-                            activePointerPos = null
-                            trailPoints.clear()
+                            liveFingerCount = 0
+                            activeTouches.clear()
+                            fingerTrails.clear()
                         }
                     }
                 }
@@ -338,25 +469,25 @@ fun VirtualTrackpadSurface(
             )
         }
 
-        // Dynamic touch trail & ring (invalidates draw phase only when finger moves)
+        // Dynamic up-to-10-finger touch rings & per-slot trails
         TrackpadTouchOverlayCanvas(
-            trailPoints = trailPoints,
-            activePointerPosProvider = { activePointerPos },
+            activeTouches = activeTouches,
+            fingerTrails = fingerTrails,
             holdActiveProvider = { holdBadgeActive }
         )
 
-        // Top-left gesture guide label
+        // Top-left gesture guide label + live 1..10 finger counter
         Surface(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(10.dp),
-            color = if (transparentScreenMode) ObsidianBg.copy(alpha = 0.72f) else Color.Transparent,
+            color = if (transparentScreenMode || multiTouchModeEnabled) ObsidianBg.copy(alpha = 0.76f) else Color.Transparent,
             shape = RoundedCornerShape(8.dp)
         ) {
             Row(
                 modifier = Modifier.padding(
-                    horizontal = if (transparentScreenMode) 8.dp else 0.dp,
-                    vertical = if (transparentScreenMode) 4.dp else 0.dp
+                    horizontal = if (transparentScreenMode || multiTouchModeEnabled) 8.dp else 0.dp,
+                    vertical = if (transparentScreenMode || multiTouchModeEnabled) 4.dp else 0.dp
                 ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -364,17 +495,29 @@ fun VirtualTrackpadSurface(
                 Icon(
                     imageVector = Icons.Rounded.TouchApp,
                     contentDescription = null,
-                    tint = (if (holdBadgeActive) EmeraldSignal else CyanElectric).copy(alpha = 0.85f),
+                    tint = (when {
+                        holdBadgeActive -> EmeraldSignal
+                        multiTouchModeEnabled -> Color(0xFFA78BFA)
+                        else -> CyanElectric
+                    }).copy(alpha = 0.88f),
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
                     text = when {
                         holdBadgeActive -> holdBadgeText
-                        transparentScreenMode -> "SCREEN PAD ACTIVE · 1F GUIDE · 2-CLICK SWIPE · HOLD LMB · 2F SCROLL"
-                        else -> "1F GUIDE · 2-CLICK SWIPE · HOLD LMB · 2F SCROLL"
+                        liveFingerCount > 1 -> "${liveFingerCount}/10 FINGERS ACTIVE"
+                        multiTouchModeEnabled && transparentScreenMode -> "10F SCREEN TOUCH · UP TO 10 FINGERS LIVE"
+                        multiTouchModeEnabled -> "10F MULTI-TOUCH · 1..10 FINGER DIGITIZER"
+                        transparentScreenMode -> "SCREEN PAD ACTIVE · 1F GUIDE · 2F SCROLL · 3F MMB · 10F HID"
+                        else -> "1F GUIDE · 2F SCROLL · 3F MMB · 10F MULTI-TOUCH"
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (holdBadgeActive) EmeraldSignal else if (transparentScreenMode) TextSecondary else TextMuted,
+                    color = when {
+                        holdBadgeActive -> EmeraldSignal
+                        liveFingerCount > 1 || multiTouchModeEnabled -> Color(0xFFA78BFA)
+                        transparentScreenMode -> TextSecondary
+                        else -> TextMuted
+                    },
                     fontSize = 10.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -394,35 +537,44 @@ fun VirtualTrackpadSurface(
 
 @Composable
 private fun TrackpadTouchOverlayCanvas(
-    trailPoints: List<Offset>,
-    activePointerPosProvider: () -> Offset?,
+    activeTouches: Map<Int, Offset>,
+    fingerTrails: Map<Int, List<Offset>>,
     holdActiveProvider: () -> Boolean
 ) {
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val count = trailPoints.size
         val holdActive = holdActiveProvider()
-        val ringColor = if (holdActive) EmeraldSignal else CyanElectric
-        if (count >= 2) {
-            val strokeW = 2.8.dp.toPx()
-            for (i in 1 until count) {
-                val alpha = (i.toFloat() / count) * 0.52f
-                drawLine(
-                    color = ringColor.copy(alpha = alpha),
-                    start = trailPoints[i - 1],
-                    end = trailPoints[i],
-                    strokeWidth = strokeW,
-                    cap = StrokeCap.Round
-                )
+        val trailStrokeW = 2.6.dp.toPx()
+        fingerTrails.forEach { (slot, trail) ->
+            val color = if (holdActive && slot == 0) EmeraldSignal else FingerPalette[slot % FingerPalette.size]
+            val count = trail.size
+            if (count >= 2) {
+                for (i in 1 until count) {
+                    val alpha = (i.toFloat() / count) * 0.55f
+                    drawLine(
+                        color = color.copy(alpha = alpha),
+                        start = trail[i - 1],
+                        end = trail[i],
+                        strokeWidth = trailStrokeW,
+                        cap = StrokeCap.Round
+                    )
+                }
             }
         }
-        activePointerPosProvider()?.let { pos ->
+        activeTouches.forEach { (slot, pos) ->
+            val color = if (holdActive && slot == 0) EmeraldSignal else FingerPalette[slot % FingerPalette.size]
             drawCircle(
-                color = ringColor.copy(alpha = 0.24f),
-                radius = if (holdActive) 28.dp.toPx() else 22.dp.toPx(),
+                color = color.copy(alpha = 0.24f),
+                radius = if (holdActive && slot == 0) 28.dp.toPx() else 22.dp.toPx(),
                 center = pos
             )
             drawCircle(
-                color = ringColor,
+                color = color.copy(alpha = 0.72f),
+                radius = 13.dp.toPx(),
+                center = pos,
+                style = Stroke(width = 1.6.dp.toPx())
+            )
+            drawCircle(
+                color = color,
                 radius = 5.5.dp.toPx(),
                 center = pos
             )
@@ -436,15 +588,20 @@ private fun TrackpadHudBadge(
     transparentScreenMode: Boolean = false
 ) {
     val hudState by UhidBusEngine.hudState.collectAsStateWithLifecycle()
+    val badgeText = if (hudState.activeTouchCount > 0) {
+        "MT:${hudState.activeTouchCount}/10 · ${hudState.lastReportHex}"
+    } else {
+        "dX:${hudState.lastMouseDx} dY:${hudState.lastMouseDy} · ${hudState.lastReportHex}"
+    }
     Surface(
         modifier = modifier,
         color = ObsidianBg.copy(alpha = if (transparentScreenMode) 0.74f else 0.82f),
         shape = RoundedCornerShape(8.dp)
     ) {
         Text(
-            text = "dX:${hudState.lastMouseDx} dY:${hudState.lastMouseDy} · ${hudState.lastReportHex}",
+            text = badgeText,
             style = MaterialTheme.typography.labelSmall,
-            color = CyanElectric,
+            color = if (hudState.activeTouchCount > 0) Color(0xFFA78BFA) else CyanElectric,
             fontFamily = JetBrainsMonoFamily,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1867,16 +2024,44 @@ fun GuiderCursorOverlay(
     val cursor by UhidBusEngine.cursorState.collectAsStateWithLifecycle()
     val maxW = (stageWidthPx - 1f).coerceAtLeast(1f)
     val maxH = (stageHeightPx - 1f).coerceAtLeast(1f)
-    VirtualMouseCursor(
-        xPxProvider = { (cursor.cursorNormX * maxW) - originOffsetX - arrowTipOffsetPx },
-        yPxProvider = { (cursor.cursorNormY * maxH) - originOffsetY - arrowTipOffsetPx },
-        activeButtonsMask = cursor.activeButtonsMask,
-        clickPulseId = cursor.lastClickPulseId,
-        clickLabel = cursor.lastClickLabel,
-        showCoordPill = showCoordPill,
-        nativeDefaultStyle = nativeDefaultStyle,
-        modifier = modifier
-    )
+
+    if (cursor.touchContacts.isNotEmpty() && cursor.multiTouchModeEnabled) {
+        Box(modifier = modifier.fillMaxSize()) {
+            cursor.touchContacts.take(UhidProtocol.MAX_MULTITOUCH_FINGERS).forEach { contact ->
+                val color = FingerPalette[contact.slotId % FingerPalette.size]
+                Box(
+                    modifier = Modifier
+                        .graphicsLayer {
+                            translationX = (contact.normX * maxW) - originOffsetX - 16.dp.toPx()
+                            translationY = (contact.normY * maxH) - originOffsetY - 16.dp.toPx()
+                        }
+                        .size(32.dp)
+                        .border(1.8.dp, color, CircleShape)
+                        .background(color.copy(alpha = 0.22f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "F${contact.slotId + 1}",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = color
+                    )
+                }
+            }
+        }
+    } else {
+        VirtualMouseCursor(
+            xPxProvider = { (cursor.cursorNormX * maxW) - originOffsetX - arrowTipOffsetPx },
+            yPxProvider = { (cursor.cursorNormY * maxH) - originOffsetY - arrowTipOffsetPx },
+            activeButtonsMask = cursor.activeButtonsMask,
+            clickPulseId = cursor.lastClickPulseId,
+            clickLabel = cursor.lastClickLabel,
+            showCoordPill = showCoordPill,
+            nativeDefaultStyle = nativeDefaultStyle,
+            modifier = modifier
+        )
+    }
 }
 
 /**

@@ -202,4 +202,76 @@ class UhidGamingLogicTest {
         UhidBusEngine.setScreenTrackpadMode(false)
         UhidBusEngine.setOverlayRunning(false)
     }
+
+    @Test
+    fun `10-finger HID multitouch report encodes and decodes all 10 simultaneous slots`() {
+        val tenContacts = (0 until 10).map { slot ->
+            com.example.uhid.TouchContact(
+                slotId = slot,
+                tipDown = true,
+                normX = (slot + 0.5f) / 10f,
+                normY = 1f - ((slot + 0.5f) / 10f)
+            )
+        }
+        val report = UhidProtocol.buildMultitouchHidReport(tenContacts)
+        assertEquals(62, report.size)
+        assertEquals(UhidProtocol.REPORT_ID_MULTITOUCH, report[0])
+        assertEquals(10, report[61].toInt() and 0xFF)
+
+        val frame = UhidProtocol.buildInput2Event(report)
+        val decoded = UhidProtocol.decodeMultitouchInput2Event(frame)
+        assertTrue(decoded != null)
+        assertEquals(3, decoded!!.reportId)
+        assertEquals(10, decoded.contactCount)
+        assertEquals(10, decoded.contacts.size)
+        for (slot in 0 until 10) {
+            val c = decoded.contacts[slot]
+            assertEquals(slot, c.slotId)
+            assertTrue(c.tipDown)
+            assertEquals(tenContacts[slot].normX, c.normX, 0.001f)
+            assertEquals(tenContacts[slot].normY, c.normY, 0.001f)
+        }
+    }
+
+    @Test
+    fun `UhidBusEngine dispatches 10 simultaneous touch contacts and clears cleanly on lift`() {
+        UhidBusEngine.setMultiTouchModeEnabled(true)
+        assertTrue(UhidBusEngine.workspaceState.value.multiTouchModeEnabled)
+
+        val tenContacts = (0 until 10).map { slot ->
+            com.example.uhid.TouchContact(
+                slotId = slot,
+                tipDown = true,
+                normX = 0.05f + slot * 0.09f,
+                normY = 0.5f
+            )
+        }
+        UhidBusEngine.dispatchMultitouchContacts(tenContacts, forceTelemetry = true)
+        assertEquals(10, UhidBusEngine.state.value.activeTouchCount)
+        assertEquals(10, UhidBusEngine.hudState.value.activeTouchCount)
+        assertEquals(10, UhidBusEngine.cursorState.value.touchContacts.size)
+        assertTrue(UhidBusEngine.hudState.value.maxFingersSeen >= 10)
+
+        val lifted = tenContacts.map { it.copy(tipDown = false) }
+        UhidBusEngine.dispatchMultitouchContacts(lifted, forceTelemetry = true)
+        assertEquals(0, UhidBusEngine.state.value.activeTouchCount)
+        assertEquals(0, UhidBusEngine.cursorState.value.touchContacts.size)
+
+        UhidBusEngine.setMultiTouchModeEnabled(false)
+    }
+
+    @Test
+    fun `keyboard holds track up to 10 simultaneous keys`() {
+        val tenKeys = listOf(
+            HidKeyCodes.KEY_Q, HidKeyCodes.KEY_W, HidKeyCodes.KEY_E, HidKeyCodes.KEY_R, HidKeyCodes.KEY_T,
+            HidKeyCodes.KEY_A, HidKeyCodes.KEY_S, HidKeyCodes.KEY_D, HidKeyCodes.KEY_F, HidKeyCodes.KEY_SPACE
+        )
+        tenKeys.forEach { UhidBusEngine.setKeyPressed(it, true) }
+        assertEquals(10, UhidBusEngine.keyboardState.value.activeHeldKeys.size)
+        tenKeys.forEach { key ->
+            assertTrue(key in UhidBusEngine.keyboardState.value.activeHeldKeys)
+        }
+        tenKeys.forEach { UhidBusEngine.setKeyPressed(it, false) }
+        assertTrue(UhidBusEngine.keyboardState.value.activeHeldKeys.isEmpty())
+    }
 }

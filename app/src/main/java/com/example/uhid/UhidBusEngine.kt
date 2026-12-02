@@ -33,6 +33,7 @@ enum class UhidPacketChannel {
     LIFECYCLE,
     MOUSE,
     KEYBOARD,
+    TOUCH,
     SYNTHETIC_SIM
 }
 
@@ -122,6 +123,7 @@ data class UhidBusState(
     val nativeConfig: NativeApiConfig = NativeApiConfig(),
     val trackpadLongPressEnabled: Boolean = true,
     val twoClickSwipeEnabled: Boolean = true,
+    val multiTouchModeEnabled: Boolean = false,
     val screenTrackpadMode: Boolean = false,
     val trackpadHidden: Boolean = false,
     val packetsSent: Long = 0L,
@@ -134,6 +136,9 @@ data class UhidBusState(
     val lastClickPulseId: Long = 0L,
     val lastClickLabel: String = "",
     val scrollAccumulator: Float = 0f,
+    val touchContacts: List<TouchContact> = emptyList(),
+    val activeTouchCount: Int = 0,
+    val maxFingersSeen: Int = 0,
     val signalGeneratorRunning: Boolean = false,
     val virtualKeyboardOpen: Boolean = false,
     val overlayRunning: Boolean = false,
@@ -146,7 +151,9 @@ data class CursorUiState(
     val cursorNormY: Float = 0.45f,
     val activeButtonsMask: Int = 0,
     val lastClickPulseId: Long = 0L,
-    val lastClickLabel: String = ""
+    val lastClickLabel: String = "",
+    val touchContacts: List<TouchContact> = emptyList(),
+    val multiTouchModeEnabled: Boolean = false
 )
 
 data class TrackpadHudState(
@@ -156,6 +163,8 @@ data class TrackpadHudState(
     val lastMouseDy: Int = 0,
     val lastReportHex: String = "01 00 00 00 00 00",
     val scrollAccumulator: Float = 0f,
+    val activeTouchCount: Int = 0,
+    val maxFingersSeen: Int = 0,
     val packetsSent: Long = 0L,
     val bytesTransmitted: Long = 0L
 )
@@ -189,6 +198,7 @@ data class WorkspaceUiState(
     val nativeConfig: NativeApiConfig = NativeApiConfig(),
     val trackpadLongPressEnabled: Boolean = true,
     val twoClickSwipeEnabled: Boolean = true,
+    val multiTouchModeEnabled: Boolean = false,
     val screenTrackpadMode: Boolean = false,
     val trackpadHidden: Boolean = false,
     val signalGeneratorRunning: Boolean = false,
@@ -323,7 +333,9 @@ object UhidBusEngine {
                 cursorNormY = snapshot.cursorNormY,
                 activeButtonsMask = snapshot.activeButtonsMask,
                 lastClickPulseId = snapshot.lastClickPulseId,
-                lastClickLabel = snapshot.lastClickLabel
+                lastClickLabel = snapshot.lastClickLabel,
+                touchContacts = snapshot.touchContacts,
+                multiTouchModeEnabled = snapshot.multiTouchModeEnabled
             )
         }
         if (syncHud) {
@@ -337,6 +349,8 @@ object UhidBusEngine {
                     lastMouseDy = snapshot.lastMouseDy,
                     lastReportHex = snapshot.lastReportHex,
                     scrollAccumulator = snapshot.scrollAccumulator,
+                    activeTouchCount = snapshot.activeTouchCount,
+                    maxFingersSeen = snapshot.maxFingersSeen,
                     packetsSent = snapshot.packetsSent,
                     bytesTransmitted = snapshot.bytesTransmitted
                 )
@@ -373,6 +387,7 @@ object UhidBusEngine {
                 nativeConfig = snapshot.nativeConfig,
                 trackpadLongPressEnabled = snapshot.trackpadLongPressEnabled,
                 twoClickSwipeEnabled = snapshot.twoClickSwipeEnabled,
+                multiTouchModeEnabled = snapshot.multiTouchModeEnabled,
                 screenTrackpadMode = snapshot.screenTrackpadMode,
                 trackpadHidden = snapshot.trackpadHidden,
                 signalGeneratorRunning = snapshot.signalGeneratorRunning,
@@ -446,6 +461,14 @@ object UhidBusEngine {
 
     fun setTwoClickSwipeEnabled(enabled: Boolean) {
         updateMainState(syncWorkspace = true) { it.copy(twoClickSwipeEnabled = enabled) }
+    }
+
+    fun setMultiTouchModeEnabled(enabled: Boolean) {
+        updateMainState(syncCursor = true, syncWorkspace = true) { it.copy(multiTouchModeEnabled = enabled) }
+    }
+
+    fun toggleMultiTouchMode() {
+        updateMainState(syncCursor = true, syncWorkspace = true) { it.copy(multiTouchModeEnabled = !it.multiTouchModeEnabled) }
     }
 
     fun setScreenTrackpadMode(enabled: Boolean) {
@@ -720,6 +743,136 @@ object UhidBusEngine {
             pan = panInt,
             channel = UhidPacketChannel.MOUSE
         )
+    }
+
+    /**
+     * Dispatches up to 10 simultaneous touch contacts (slotId 0..9) encoded as HID Report ID 0x03.
+     * Streams live to /dev/uhid & SHIZUKU_INJECT when not blocked by the fullscreen Screen Pad overlay,
+     * and mirrors all 10 contacts to the Virtual Guider Stage & telemetry HUD.
+     */
+    fun dispatchMultitouchContacts(
+        contacts: List<TouchContact>,
+        forceTelemetry: Boolean = false
+    ) {
+        ensureAttached()
+        val clamped = contacts.take(UhidProtocol.MAX_MULTITOUCH_FINGERS)
+        val downContacts = clamped.filter { it.tipDown }
+        val curr = _state.value
+        val inScreenPadOverlay = curr.screenTrackpadMode && curr.overlayRunning && screenPadTouchActive
+        val report = UhidProtocol.buildMultitouchHidReport(clamped)
+        val uhidEvent = UhidProtocol.buildInput2Event(report)
+
+        if (!inScreenPadOverlay) {
+            UhidDaemonClient.sendUhidFrame(uhidEvent)
+        }
+
+        val now = System.currentTimeMillis()
+        val isDiscreteChange = forceTelemetry || downContacts.size != curr.activeTouchCount
+        val reportHex = if (isDiscreteChange || now - lastHudEmitMs >= 45L) {
+            UhidProtocol.toHex(report, 16)
+        } else {
+            curr.lastReportHex
+        }
+
+        updateMainState(
+            syncCursor = true,
+            syncHud = true,
+            forceHud = isDiscreteChange
+        ) { state ->
+            state.copy(
+                touchContacts = downContacts,
+                activeTouchCount = downContacts.size,
+                maxFingersSeen = maxOf(state.maxFingersSeen, downContacts.size),
+                lastReportHex = reportHex
+            )
+        }
+
+        if (isDiscreteChange || now - lastTelemetryEmitMs >= 60L) {
+            recordFrame(
+                eventType = UhidEventType.UHID_INPUT2,
+                channel = UhidPacketChannel.TOUCH,
+                hidReport = report,
+                uhidFrame = uhidEvent,
+                summary = "TOUCH [${downContacts.size}/10 fingers active]",
+                immediate = isDiscreteChange
+            )
+        } else {
+            _state.update {
+                it.copy(
+                    packetsSent = it.packetsSent + 1,
+                    bytesTransmitted = it.bytesTransmitted + uhidEvent.size
+                )
+            }
+        }
+    }
+
+    /**
+     * Replays up to 10 simultaneous touch strokes/taps through the Screen Pad overlay by committing
+     * passthrough first and dispatching through the active backend (HID Daemon or Accessibility Bridge).
+     */
+    fun replayScreenPadMultitouch(
+        fingerPaths: List<List<TouchContact>>,
+        durationMs: Long = 175L
+    ) {
+        val validPaths = fingerPaths.filter { it.isNotEmpty() }.take(UhidProtocol.MAX_MULTITOUCH_FINGERS)
+        if (validPaths.isEmpty()) return
+        ensureAttached()
+        val curr = _state.value
+        val maxW = (curr.guiderWidthPx - 1f).coerceAtLeast(1f)
+        val maxH = (curr.guiderHeightPx - 1f).coerceAtLeast(1f)
+        val controller = screenPadController
+
+        scope.launch {
+            try {
+                markSelfTapSuppression(260L)
+                if (controller != null) {
+                    awaitScreenPadPassthrough(controller)
+                }
+                val daemonMode = UhidDaemonClient.connectedDaemonMode
+                if (daemonMode != null) {
+                    val maxLen = validPaths.maxOf { it.size }.coerceAtLeast(1)
+                    val sampleStep = (maxLen / 8).coerceAtLeast(1)
+                    var stepIdx = 0
+                    while (stepIdx < maxLen) {
+                        val frameContacts = validPaths.mapNotNull { path ->
+                            val sample = path[minOf(stepIdx, path.lastIndex)]
+                            sample.copy(tipDown = true)
+                        }
+                        val ev = UhidProtocol.buildInput2Event(UhidProtocol.buildMultitouchHidReport(frameContacts))
+                        UhidDaemonClient.sendUhidFrame(ev)
+                        delay(14)
+                        stepIdx = if (stepIdx == maxLen - 1) maxLen else minOf(stepIdx + sampleStep, maxLen - 1)
+                    }
+                    val releaseContacts = validPaths.map { path ->
+                        path.last().copy(tipDown = false)
+                    }
+                    UhidDaemonClient.sendUhidFrame(
+                        UhidProtocol.buildInput2Event(UhidProtocol.buildMultitouchHidReport(releaseContacts))
+                    )
+                    delay(35)
+                } else {
+                    val a11y = RishPadAccessibilityService.current()
+                    if (a11y != null) {
+                        val pxPaths = validPaths.map { path ->
+                            path.map { c -> (c.normX * maxW) to (c.normY * maxH) }
+                        }
+                        val done = CompletableDeferred<Unit>()
+                        a11y.performMultiFingerGestures(pxPaths, durationMs) {
+                            done.complete(Unit)
+                        }
+                        withTimeoutOrNull(750L) { done.await() }
+                        delay(16)
+                    }
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    markSelfTapSuppression(50L)
+                    if (_state.value.activeButtonsMask == 0 && !screenPadTouchActive) {
+                        controller?.setScreenPadPassthrough(false)
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -1100,7 +1253,7 @@ object UhidBusEngine {
                 }
             }
 
-            heldKeysSnapshot = heldKeyDownTimestamps.keys.take(6)
+            heldKeysSnapshot = heldKeyDownTimestamps.keys.take(UhidProtocol.MAX_MULTITOUCH_FINGERS)
             val extraCombined = heldKeyExtraMods.values.fold(0) { acc, m -> acc or m }
             val stickyMask = if (!pressed && heldKeysSnapshot.isEmpty() && stickyKeyConsumedByHold) {
                 stickyKeyConsumedByHold = false
@@ -1131,7 +1284,7 @@ object UhidBusEngine {
 
         emitKeyboardPacket(
             modifierMask = combinedModSnapshot,
-            keyCodes = heldKeysSnapshot,
+            keyCodes = heldKeysSnapshot.take(6),
             channel = UhidPacketChannel.KEYBOARD,
             labelOverride = label
         )

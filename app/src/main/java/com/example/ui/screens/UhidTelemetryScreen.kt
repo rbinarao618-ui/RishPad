@@ -83,6 +83,7 @@ fun UhidTelemetryScreen(
     onSyncNativeApiNow: () -> Unit = {},
     onTrackpadLongPressChange: (Boolean) -> Unit = {},
     onTwoClickSwipeChange: (Boolean) -> Unit = {},
+    onMultiTouchModeChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -200,7 +201,7 @@ fun UhidTelemetryScreen(
                         ) {
                             Column(modifier = Modifier.padding(10.dp)) {
                                 Text(
-                                    text = "HID_REPORT_DESCRIPTOR (${UhidProtocol.HID_REPORT_DESCRIPTOR.size} bytes · Mouse ID:1 + KBD ID:2)",
+                                    text = "HID_REPORT_DESCRIPTOR (${UhidProtocol.HID_REPORT_DESCRIPTOR.size} bytes · Mouse ID:1 + KBD ID:2 + Touch 10F ID:3)",
                                     fontFamily = JetBrainsMonoFamily,
                                     fontSize = 10.sp,
                                     color = CyanElectric
@@ -374,6 +375,34 @@ fun UhidTelemetryScreen(
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = ObsidianBg,
                                     checkedTrackColor = CyanElectric
+                                )
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "10-Finger Multi-Touch Mode (Report ID 0x03)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextSecondary
+                                )
+                                Text(
+                                    text = "Stream up to 10 simultaneous finger contacts directly as HID Touch / Android MotionEvent pointers",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted
+                                )
+                            }
+                            Switch(
+                                checked = workspaceState.multiTouchModeEnabled,
+                                onCheckedChange = onMultiTouchModeChange,
+                                modifier = Modifier.testTag("multitouch_mode_switch"),
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = ObsidianBg,
+                                    checkedTrackColor = ColorTokens.VioletSim
                                 )
                             )
                         }
@@ -623,6 +652,7 @@ private fun UhidPacketRow(packet: UhidPacketRecord) {
         UhidPacketChannel.LIFECYCLE -> EmeraldSignal
         UhidPacketChannel.MOUSE -> CyanElectric
         UhidPacketChannel.KEYBOARD -> AmberPulse
+        UhidPacketChannel.TOUCH -> ColorTokens.VioletSim
         UhidPacketChannel.SYNTHETIC_SIM -> ColorTokens.VioletSim
     }
 

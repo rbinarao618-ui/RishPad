@@ -346,7 +346,8 @@ fun RishPadApp(viewModel: MainViewModel = viewModel()) {
                                 onSyncNativeApiChange = viewModel::updateSyncNativeApiConfig,
                                 onSyncNativeApiNow = viewModel::syncNowToNativeAndroidConfig,
                                 onTrackpadLongPressChange = viewModel::updateTrackpadLongPress,
-                                onTwoClickSwipeChange = viewModel::updateTwoClickSwipe
+                                onTwoClickSwipeChange = viewModel::updateTwoClickSwipe,
+                                onMultiTouchModeChange = viewModel::updateMultiTouchMode
                             )
                         }
 

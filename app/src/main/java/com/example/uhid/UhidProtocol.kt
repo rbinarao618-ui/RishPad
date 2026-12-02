@@ -16,8 +16,12 @@ enum class UhidEventType(val code: Int, val symbol: String) {
     UHID_OPEN(4, "UHID_OPEN"),
     UHID_CLOSE(5, "UHID_CLOSE"),
     UHID_OUTPUT(6, "UHID_OUTPUT"),
+    UHID_GET_REPORT(9, "UHID_GET_REPORT"),
+    UHID_GET_REPORT_REPLY(10, "UHID_GET_REPORT_REPLY"),
     UHID_CREATE2(11, "UHID_CREATE2"),
-    UHID_INPUT2(12, "UHID_INPUT2")
+    UHID_INPUT2(12, "UHID_INPUT2"),
+    UHID_SET_REPORT(13, "UHID_SET_REPORT"),
+    UHID_SET_REPORT_REPLY(14, "UHID_SET_REPORT_REPLY")
 }
 
 data class DecodedMouseReport(
@@ -35,14 +39,33 @@ data class DecodedKeyboardReport(
     val keyCodes: List<Int>
 )
 
+data class TouchContact(
+    val slotId: Int,
+    val tipDown: Boolean,
+    val normX: Float,
+    val normY: Float
+)
+
+data class DecodedMultitouchReport(
+    val reportId: Int,
+    val contactCount: Int,
+    val contacts: List<TouchContact>
+)
+
 /**
  * Authentic Linux <linux/uhid.h> binary protocol encoder & HID descriptor specification.
  * Constructs real little-endian struct uhid_event frames and HID input reports for
- * simulated UHID transmission and decoding.
+ * Mouse (ID 1), 6KRO Keyboard (ID 2), and 10-Finger Multi-Touch Digitizer (ID 3 & Feature ID 4).
  */
 object UhidProtocol {
     const val REPORT_ID_MOUSE: Byte = 0x01
     const val REPORT_ID_KEYBOARD: Byte = 0x02
+    const val REPORT_ID_MULTITOUCH: Byte = 0x03
+    const val REPORT_ID_TOUCH_FEATURE: Byte = 0x04
+
+    const val MAX_MULTITOUCH_FINGERS = 10
+    const val TOUCH_LOGICAL_MAX = 32767
+    private const val BYTES_PER_TOUCH_SLOT = 6
 
     const val MOUSE_BTN_LEFT = 0x01
     const val MOUSE_BTN_RIGHT = 0x02
@@ -51,9 +74,74 @@ object UhidProtocol {
     const val DEFAULT_VENDOR_ID = 0x18D1
     const val DEFAULT_PRODUCT_ID = 0x4EE7
 
+    private fun buildTouchCollectionInts(): List<Int> {
+        val list = mutableListOf(
+            0x05, 0x0D,       // Usage Page (Digitizers)
+            0x09, 0x04,       // Usage (Touch Screen)
+            0xA1, 0x01,       // Collection (Application)
+            0x85, 0x03        //   Report ID (3)
+        )
+        repeat(MAX_MULTITOUCH_FINGERS) {
+            list.addAll(
+                listOf(
+                    0x09, 0x22,             // Usage (Finger)
+                    0xA1, 0x02,             // Collection (Logical)
+                    0x09, 0x42,             //   Usage (Tip Switch)
+                    0x15, 0x00,             //   Logical Minimum (0)
+                    0x25, 0x01,             //   Logical Maximum (1)
+                    0x75, 0x01,             //   Report Size (1)
+                    0x95, 0x01,             //   Report Count (1)
+                    0x81, 0x02,             //   Input (Data, Variable, Absolute)
+                    0x09, 0x32,             //   Usage (In Range)
+                    0x81, 0x02,             //   Input (Data, Variable, Absolute)
+                    0x95, 0x06,             //   Report Count (6) - padding to byte
+                    0x81, 0x03,             //   Input (Constant, Variable, Absolute)
+                    0x75, 0x08,             //   Report Size (8)
+                    0x95, 0x01,             //   Report Count (1)
+                    0x15, 0x00,             //   Logical Minimum (0)
+                    0x25, 0x09,             //   Logical Maximum (9)
+                    0x09, 0x51,             //   Usage (Contact Identifier)
+                    0x81, 0x02,             //   Input (Data, Variable, Absolute)
+                    0x05, 0x01,             //   Usage Page (Generic Desktop)
+                    0x15, 0x00,             //   Logical Minimum (0)
+                    0x26, 0xFF, 0x7F,       //   Logical Maximum (32767)
+                    0x75, 0x10,             //   Report Size (16)
+                    0x95, 0x01,             //   Report Count (1)
+                    0x55, 0x00,             //   Unit Exponent (0)
+                    0x65, 0x00,             //   Unit (None)
+                    0x09, 0x30,             //   Usage (X)
+                    0x81, 0x02,             //   Input (Data, Variable, Absolute)
+                    0x09, 0x31,             //   Usage (Y)
+                    0x81, 0x02,             //   Input (Data, Variable, Absolute)
+                    0x05, 0x0D,             //   Usage Page (Digitizers)
+                    0xC0                    // End Collection (Logical)
+                )
+            )
+        }
+        list.addAll(
+            listOf(
+                0x09, 0x54,       // Usage (Contact Count)
+                0x15, 0x00,       // Logical Minimum (0)
+                0x25, 0x0A,       // Logical Maximum (10)
+                0x75, 0x08,       // Report Size (8)
+                0x95, 0x01,       // Report Count (1)
+                0x81, 0x02,       // Input (Data, Variable, Absolute)
+                0x85, 0x04,       // Report ID (4)
+                0x09, 0x55,       // Usage (Contact Count Maximum)
+                0x25, 0x0A,       // Logical Maximum (10)
+                0x75, 0x08,       // Report Size (8)
+                0x95, 0x01,       // Report Count (1)
+                0xB1, 0x02,       // Feature (Data, Variable, Absolute)
+                0xC0              // End Collection (Application)
+            )
+        )
+        return list
+    }
+
     // Combined HID Report Descriptor:
     // Report ID 1: 5-button Relative Mouse + Vertical Wheel + Horizontal AC Pan
     // Report ID 2: Standard 8-byte HID Keyboard (Modifiers + Reserved + 6-key rollover)
+    // Report ID 3/4: 10-Finger Parallel Multi-Touch Digitizer Touch Screen (up to 10 contacts)
     val HID_REPORT_DESCRIPTOR: ByteArray = intArrayOf(
         // Mouse Collection (Report ID 1)
         0x05, 0x01,       // Usage Page (Generic Desktop)
@@ -117,7 +205,7 @@ object UhidProtocol {
         0x29, 0x65,       //   Usage Maximum (101)
         0x81, 0x00,       //   Input (Data, Array)
         0xC0              // End Collection
-    ).map { it.toByte() }.toByteArray()
+    ).plus(buildTouchCollectionInts()).map { it.toByte() }.toByteArray()
 
     /**
      * Builds struct uhid_create2_req inside struct uhid_event:
@@ -245,6 +333,85 @@ object UhidProtocol {
         buf.get() // reserved
         val keys = (0 until 6).map { buf.get().toInt() and 0xFF }.filter { it != 0 }
         return DecodedKeyboardReport(reportId, mod, keys)
+    }
+
+    /**
+     * Builds a 62-byte 10-Finger Multi-Touch HID Input Report (Report ID 0x03):
+     * [0] Report ID = 0x03
+     * [1..60] 10 x 6-byte slots: flags(1B) + contactId(1B) + x(2B LE 0..32767) + y(2B LE 0..32767)
+     * [61] Valid contact count (0..10)
+     */
+    fun buildMultitouchHidReport(contacts: List<TouchContact>): ByteArray {
+        val clamped = contacts.take(MAX_MULTITOUCH_FINGERS)
+        val size = 1 + (MAX_MULTITOUCH_FINGERS * BYTES_PER_TOUCH_SLOT) + 1
+        val out = ByteArray(size)
+        out[0] = REPORT_ID_MULTITOUCH
+        clamped.forEachIndexed { idx, c ->
+            val off = 1 + idx * BYTES_PER_TOUCH_SLOT
+            val xAbs = (c.normX.coerceIn(0f, 1f) * TOUCH_LOGICAL_MAX).toInt().coerceIn(0, TOUCH_LOGICAL_MAX)
+            val yAbs = (c.normY.coerceIn(0f, 1f) * TOUCH_LOGICAL_MAX).toInt().coerceIn(0, TOUCH_LOGICAL_MAX)
+            out[off] = if (c.tipDown) 0x03 else 0x00
+            out[off + 1] = c.slotId.coerceIn(0, MAX_MULTITOUCH_FINGERS - 1).toByte()
+            out[off + 2] = (xAbs and 0xFF).toByte()
+            out[off + 3] = ((xAbs ushr 8) and 0xFF).toByte()
+            out[off + 4] = (yAbs and 0xFF).toByte()
+            out[off + 5] = ((yAbs ushr 8) and 0xFF).toByte()
+        }
+        out[size - 1] = clamped.size.toByte()
+        return out
+    }
+
+    fun decodeMultitouchInput2Event(uhidEventBytes: ByteArray): DecodedMultitouchReport? {
+        val expectedReportSize = 1 + (MAX_MULTITOUCH_FINGERS * BYTES_PER_TOUCH_SLOT) + 1
+        if (uhidEventBytes.size < 6 + expectedReportSize) return null
+        val buf = ByteBuffer.wrap(uhidEventBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val type = buf.int
+        val size = buf.short.toInt() and 0xFFFF
+        if (type != UhidEventType.UHID_INPUT2.code || size < expectedReportSize || uhidEventBytes.size < 6 + size) {
+            return null
+        }
+        val reportId = buf.get().toInt() and 0xFF
+        if (reportId != REPORT_ID_MULTITOUCH.toInt()) return null
+        val slotList = ArrayList<TouchContact>(MAX_MULTITOUCH_FINGERS)
+        for (i in 0 until MAX_MULTITOUCH_FINGERS) {
+            val flags = buf.get().toInt() and 0xFF
+            val slotId = buf.get().toInt() and 0xFF
+            val xAbs = buf.short.toInt() and 0xFFFF
+            val yAbs = buf.short.toInt() and 0xFFFF
+            slotList.add(
+                TouchContact(
+                    slotId = slotId,
+                    tipDown = (flags and 0x01) != 0,
+                    normX = (xAbs.toFloat() / TOUCH_LOGICAL_MAX).coerceIn(0f, 1f),
+                    normY = (yAbs.toFloat() / TOUCH_LOGICAL_MAX).coerceIn(0f, 1f)
+                )
+            )
+        }
+        val count = (buf.get().toInt() and 0xFF).coerceIn(0, MAX_MULTITOUCH_FINGERS)
+        return DecodedMultitouchReport(
+            reportId = reportId,
+            contactCount = count,
+            contacts = slotList.take(count)
+        )
+    }
+
+    fun buildGetReportReplyEvent(requestId: Int, err: Int, data: ByteArray): ByteArray {
+        val header = 4 + 4 + 2 + 2
+        val buf = ByteBuffer.allocate(header + data.size).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(UhidEventType.UHID_GET_REPORT_REPLY.code)
+        buf.putInt(requestId)
+        buf.putShort(err.toShort())
+        buf.putShort(data.size.toShort())
+        buf.put(data)
+        return buf.array()
+    }
+
+    fun buildSetReportReplyEvent(requestId: Int, err: Int = 0): ByteArray {
+        val buf = ByteBuffer.allocate(10).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(UhidEventType.UHID_SET_REPORT_REPLY.code)
+        buf.putInt(requestId)
+        buf.putShort(err.toShort())
+        return buf.array()
     }
 
     /**

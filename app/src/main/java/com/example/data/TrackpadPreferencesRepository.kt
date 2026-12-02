@@ -23,7 +23,8 @@ data class TrackpadSettings(
     val sizePreset: InputSizePreset = InputSizePreset.NORMAL_NATIVE,
     val syncNativeApiConfig: Boolean = true,
     val trackpadLongPressEnabled: Boolean = true,
-    val twoClickSwipeEnabled: Boolean = true
+    val twoClickSwipeEnabled: Boolean = true,
+    val multiTouchModeEnabled: Boolean = false
 )
 
 class TrackpadPreferencesRepository(private val context: Context) {
@@ -37,6 +38,7 @@ class TrackpadPreferencesRepository(private val context: Context) {
         val SYNC_NATIVE_API = booleanPreferencesKey("sync_native_api")
         val TRACKPAD_LONG_PRESS = booleanPreferencesKey("trackpad_long_press")
         val TWO_CLICK_SWIPE = booleanPreferencesKey("two_click_swipe")
+        val MULTI_TOUCH_MODE = booleanPreferencesKey("multi_touch_mode")
     }
 
     val settingsFlow: Flow<TrackpadSettings> = context.trackpadDataStore.data.map { prefs ->
@@ -52,7 +54,8 @@ class TrackpadPreferencesRepository(private val context: Context) {
             sizePreset = preset,
             syncNativeApiConfig = prefs[Keys.SYNC_NATIVE_API] ?: true,
             trackpadLongPressEnabled = prefs[Keys.TRACKPAD_LONG_PRESS] ?: true,
-            twoClickSwipeEnabled = prefs[Keys.TWO_CLICK_SWIPE] ?: true
+            twoClickSwipeEnabled = prefs[Keys.TWO_CLICK_SWIPE] ?: true,
+            multiTouchModeEnabled = prefs[Keys.MULTI_TOUCH_MODE] ?: false
         )
     }
 
@@ -86,5 +89,9 @@ class TrackpadPreferencesRepository(private val context: Context) {
 
     suspend fun setTwoClickSwipeEnabled(enabled: Boolean) {
         context.trackpadDataStore.edit { it[Keys.TWO_CLICK_SWIPE] = enabled }
+    }
+
+    suspend fun setMultiTouchModeEnabled(enabled: Boolean) {
+        context.trackpadDataStore.edit { it[Keys.MULTI_TOUCH_MODE] = enabled }
     }
 }

@@ -65,6 +65,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -100,6 +101,7 @@ import com.example.ui.theme.ObsidianSurfaceHigh
 import com.example.ui.theme.RishPadTheme
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
@@ -382,6 +384,7 @@ class FloatingTrackpadService : Service() {
                                 nativeConfig = wsState.nativeConfig,
                                 longPressToHoldEnabled = wsState.trackpadLongPressEnabled,
                                 twoClickSwipeEnabled = wsState.twoClickSwipeEnabled,
+                                multiTouchModeEnabled = wsState.multiTouchModeEnabled,
                                 testTagName = "screen_overlay_trackpad"
                             )
                         }
@@ -723,6 +726,39 @@ private fun FloatingTrackpadCard(
                     Surface(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
+                            .clickable { UhidBusEngine.toggleMultiTouchMode() }
+                            .border(
+                                1.dp,
+                                if (wsState.multiTouchModeEnabled) Color(0xFFA78BFA) else ObsidianOutline,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .testTag("overlay_screen_pad_multitouch_toggle"),
+                        color = if (wsState.multiTouchModeEnabled) Color(0xFFA78BFA).copy(alpha = 0.22f) else ObsidianSurfaceHigh,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.TouchApp,
+                                contentDescription = "Toggle 10-finger multi-touch mode",
+                                tint = if (wsState.multiTouchModeEnabled) Color(0xFFA78BFA) else TextSecondary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "10F",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (wsState.multiTouchModeEnabled) Color(0xFFA78BFA) else TextSecondary
+                            )
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
                             .clickable { UhidBusEngine.setScreenTrackpadMode(false) }
                             .border(1.dp, AmberPulse.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
                             .testTag("overlay_exit_screen_pad_button"),
@@ -893,6 +929,29 @@ private fun FloatingTrackpadCard(
                     )
                     OverlayHudSubline(bridgeLabel = wsState.bridgeMode.label)
                 }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { UhidBusEngine.toggleMultiTouchMode() }
+                        .border(
+                            1.dp,
+                            if (wsState.multiTouchModeEnabled) Color(0xFFA78BFA) else ObsidianOutline,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .testTag("overlay_multitouch_toggle"),
+                    color = if (wsState.multiTouchModeEnabled) Color(0xFFA78BFA).copy(alpha = 0.22f) else ObsidianSurfaceHigh,
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "10F",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (wsState.multiTouchModeEnabled) Color(0xFFA78BFA) else TextSecondary,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(4.dp))
                 IconButton(
                     onClick = { UhidBusEngine.setScreenTrackpadMode(true) },
                     modifier = Modifier
@@ -941,6 +1000,7 @@ private fun FloatingTrackpadCard(
                 nativeConfig = wsState.nativeConfig,
                 longPressToHoldEnabled = wsState.trackpadLongPressEnabled,
                 twoClickSwipeEnabled = wsState.twoClickSwipeEnabled,
+                multiTouchModeEnabled = wsState.multiTouchModeEnabled,
                 testTagName = "floating_overlay_trackpad"
             )
 

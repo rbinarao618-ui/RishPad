@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.LayersClear
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Power
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -330,6 +331,7 @@ private fun FullScreenInAppTrackpadStage(
                 nativeConfig = workspaceState.nativeConfig,
                 longPressToHoldEnabled = workspaceState.trackpadLongPressEnabled,
                 twoClickSwipeEnabled = workspaceState.twoClickSwipeEnabled,
+                multiTouchModeEnabled = workspaceState.multiTouchModeEnabled,
                 modifier = Modifier.fillMaxSize(),
                 testTagName = "in_app_full_screen_trackpad"
             )
@@ -388,6 +390,39 @@ private fun FullScreenInAppTrackpadStage(
                                 contentDescription = "Center cursor",
                                 tint = TextPrimary,
                                 modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { UhidBusEngine.toggleMultiTouchMode() }
+                            .border(
+                                1.dp,
+                                if (workspaceState.multiTouchModeEnabled) Color(0xFFA78BFA) else ObsidianOutline,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .testTag("screen_pad_multitouch_button"),
+                        color = if (workspaceState.multiTouchModeEnabled) Color(0xFFA78BFA).copy(alpha = 0.24f) else ObsidianSurfaceHigh
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.TouchApp,
+                                contentDescription = "Toggle 10-finger multi-touch mode",
+                                tint = if (workspaceState.multiTouchModeEnabled) Color(0xFFA78BFA) else TextPrimary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "10F",
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (workspaceState.multiTouchModeEnabled) Color(0xFFA78BFA) else TextPrimary
                             )
                         }
                     }
@@ -1063,6 +1098,38 @@ private fun TrackpadAndMouseBarSection(
                     Surface(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
+                            .clickable { UhidBusEngine.toggleMultiTouchMode() }
+                            .border(
+                                1.dp,
+                                if (workspaceState.multiTouchModeEnabled) Color(0xFFA78BFA) else ObsidianOutline,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .testTag("card_multitouch_button"),
+                        color = if (workspaceState.multiTouchModeEnabled) Color(0xFFA78BFA).copy(alpha = 0.2f) else ObsidianSurfaceElevated
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.TouchApp,
+                                contentDescription = "Toggle 10-finger multi-touch mode",
+                                tint = if (workspaceState.multiTouchModeEnabled) Color(0xFFA78BFA) else TextSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "10F Touch",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                color = if (workspaceState.multiTouchModeEnabled) Color(0xFFA78BFA) else TextSecondary
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
                             .clickable { UhidBusEngine.setScreenTrackpadMode(true) }
                             .border(1.dp, CyanElectric.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                             .testTag("card_screen_pad_button"),
@@ -1134,6 +1201,7 @@ private fun TrackpadAndMouseBarSection(
                     nativeConfig = workspaceState.nativeConfig,
                     longPressToHoldEnabled = workspaceState.trackpadLongPressEnabled,
                     twoClickSwipeEnabled = workspaceState.twoClickSwipeEnabled,
+                    multiTouchModeEnabled = workspaceState.multiTouchModeEnabled,
                     testTagName = "in_app_trackpad_surface"
                 )
             }

@@ -72,6 +72,8 @@ object UhidKernelDaemon {
     private var displayHeight = 1920f
     private var prevButtons = 0
     private var downTime = 0L
+    private var touchDownTime = 0L
+    private val activeTouchSlots = LinkedHashMap<Int, Pair<Float, Float>>()
     private val injectedHeldKeys = mutableMapOf<Int, Long>()
 
     @JvmStatic
@@ -299,6 +301,33 @@ object UhidKernelDaemon {
                                 }
                             }
                             UhidEventType.UHID_STOP.code -> uhidStartedByKernel = false
+                            UhidEventType.UHID_GET_REPORT.code -> if (read >= 9) {
+                                val reqId = ByteBuffer.wrap(buf, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                                val rnum = buf[8].toInt() and 0xFF
+                                val replyData = if (rnum == UhidProtocol.REPORT_ID_TOUCH_FEATURE.toInt()) {
+                                    byteArrayOf(
+                                        UhidProtocol.REPORT_ID_TOUCH_FEATURE,
+                                        UhidProtocol.MAX_MULTITOUCH_FINGERS.toByte()
+                                    )
+                                } else {
+                                    byteArrayOf(rnum.toByte(), 0x00)
+                                }
+                                val reply = UhidProtocol.padToKernelStruct(
+                                    UhidProtocol.buildGetReportReplyEvent(reqId, 0, replyData)
+                                )
+                                synchronized(uhidWriteLock) {
+                                    runCatching { Os.write(fd, reply, 0, reply.size) }
+                                }
+                            }
+                            UhidEventType.UHID_SET_REPORT.code -> if (read >= 8) {
+                                val reqId = ByteBuffer.wrap(buf, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                                val reply = UhidProtocol.padToKernelStruct(
+                                    UhidProtocol.buildSetReportReplyEvent(reqId, 0)
+                                )
+                                synchronized(uhidWriteLock) {
+                                    runCatching { Os.write(fd, reply, 0, reply.size) }
+                                }
+                            }
                         }
                     } else {
                         Thread.sleep(25)
@@ -435,6 +464,12 @@ object UhidKernelDaemon {
         }
 
         if (mode == "SHIZUKU_INJECT") {
+            UhidProtocol.decodeMultitouchInput2Event(compactFrame)?.let { mt ->
+                synchronized(inputLock) {
+                    injectMultitouchReport(mt)
+                }
+                return
+            }
             UhidProtocol.decodeMouseInput2Event(compactFrame)?.let { mouse ->
                 synchronized(inputLock) {
                     injectMouseReport(mouse)
@@ -543,6 +578,111 @@ object UhidKernelDaemon {
         if (actionButton != 0) {
             runCatching { setActionButtonMethod?.invoke(ev, actionButton) }
         }
+        injectEvent(ev)
+        ev.recycle()
+    }
+
+    private fun injectMultitouchReport(report: DecodedMultitouchReport) {
+        val now = SystemClock.uptimeMillis()
+        val maxW = (displayWidth - 1f).coerceAtLeast(1f)
+        val maxH = (displayHeight - 1f).coerceAtLeast(1f)
+        val desired = LinkedHashMap<Int, Pair<Float, Float>>()
+        for (c in report.contacts) {
+            if (c.tipDown && desired.size < UhidProtocol.MAX_MULTITOUCH_FINGERS) {
+                val px = (c.normX.coerceIn(0f, 1f) * maxW).coerceIn(0f, maxW)
+                val py = (c.normY.coerceIn(0f, 1f) * maxH).coerceIn(0f, maxH)
+                desired[c.slotId.coerceIn(0, UhidProtocol.MAX_MULTITOUCH_FINGERS - 1)] = px to py
+            }
+        }
+
+        // 1. Lift any pointers that are no longer down
+        val liftedSlots = activeTouchSlots.keys.filter { it !in desired }
+        for (slot in liftedSlots) {
+            val idx = activeTouchSlots.keys.indexOf(slot)
+            if (idx >= 0) {
+                val action = if (activeTouchSlots.size <= 1) {
+                    MotionEvent.ACTION_UP
+                } else {
+                    MotionEvent.ACTION_POINTER_UP or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                }
+                sendTouchMotion(touchDownTime, now, action, activeTouchSlots)
+            }
+            activeTouchSlots.remove(slot)
+        }
+
+        // 2. Press any newly added pointers (up to 10 simultaneous fingers)
+        val addedSlots = desired.keys.filter { it !in activeTouchSlots }
+        for (slot in addedSlots) {
+            val coords = desired[slot] ?: continue
+            if (activeTouchSlots.isEmpty()) {
+                touchDownTime = now
+                activeTouchSlots[slot] = coords
+                sendTouchMotion(touchDownTime, now, MotionEvent.ACTION_DOWN, activeTouchSlots)
+            } else if (activeTouchSlots.size < UhidProtocol.MAX_MULTITOUCH_FINGERS) {
+                activeTouchSlots[slot] = coords
+                val idx = activeTouchSlots.keys.indexOf(slot)
+                sendTouchMotion(
+                    touchDownTime,
+                    now,
+                    MotionEvent.ACTION_POINTER_DOWN or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    activeTouchSlots
+                )
+            }
+        }
+
+        // 3. Emit ACTION_MOVE across all held pointers when coordinates updated
+        var anyMoved = false
+        for ((slot, pos) in desired) {
+            val prev = activeTouchSlots[slot]
+            if (prev != null && (kotlin.math.abs(prev.first - pos.first) >= 0.25f || kotlin.math.abs(prev.second - pos.second) >= 0.25f)) {
+                anyMoved = true
+            }
+            if (slot in activeTouchSlots) {
+                activeTouchSlots[slot] = pos
+            }
+        }
+        if (anyMoved && activeTouchSlots.isNotEmpty()) {
+            sendTouchMotion(touchDownTime, now, MotionEvent.ACTION_MOVE, activeTouchSlots)
+        }
+    }
+
+    private fun sendTouchMotion(
+        downT: Long,
+        eventT: Long,
+        action: Int,
+        slots: Map<Int, Pair<Float, Float>>
+    ) {
+        if (slots.isEmpty()) return
+        val count = slots.size.coerceAtMost(UhidProtocol.MAX_MULTITOUCH_FINGERS)
+        val props = Array(count) { MotionEvent.PointerProperties() }
+        val coords = Array(count) { MotionEvent.PointerCoords() }
+        var i = 0
+        for ((slotId, pos) in slots) {
+            if (i >= count) break
+            props[i].id = slotId
+            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER
+            coords[i].x = pos.first
+            coords[i].y = pos.second
+            coords[i].pressure = 1f
+            coords[i].size = 0.08f
+            i++
+        }
+        val ev = MotionEvent.obtain(
+            downT,
+            eventT,
+            action,
+            count,
+            props,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_TOUCHSCREEN,
+            0
+        )
         injectEvent(ev)
         ev.recycle()
     }
