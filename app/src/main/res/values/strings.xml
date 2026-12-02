@@ -13,6 +13,7 @@
     <string name="cd_drag_handle">Drag floating trackpad</string>
     <string name="cd_minimize_overlay">Minimize floating trackpad</string>
     <string name="cd_close_overlay">Close floating trackpad</string>
+    <string name="cd_screen_trackpad_toggle">Toggle full-screen trackpad mode</string>
     <string name="accessibility_service_description">Allows RishPad floating UHID trackpad and keyboard deck to dispatch pointer clicks, scrolls, navigation, and text input across apps.</string>
     <string name="wireless_pairing_channel_name">Wireless Debugging Pairing</string>
     <string name="wireless_pairing_channel_desc">Interactive notification for Shizuku-style Wireless Debugging pairing code entry</string>

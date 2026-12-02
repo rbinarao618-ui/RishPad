@@ -96,7 +96,7 @@ fun RishPadApp(viewModel: MainViewModel = viewModel()) {
     val clipboard = LocalClipboardManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val uhidState by viewModel.uhidState.collectAsStateWithLifecycle()
+    val workspaceState by viewModel.workspaceState.collectAsStateWithLifecycle()
     val wirelessState by viewModel.wirelessState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
@@ -192,7 +192,7 @@ fun RishPadApp(viewModel: MainViewModel = viewModel()) {
             overlayPermissionLauncher.launch(intent)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-            !uhidState.overlayRunning
+            !workspaceState.overlayRunning
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
@@ -294,7 +294,7 @@ fun RishPadApp(viewModel: MainViewModel = viewModel()) {
                 Box(modifier = Modifier.weight(1f)) {
                     when (uiState.activeTab) {
                         AppTab.TRACKPAD -> TrackpadWorkspaceScreen(
-                            uhidState = uhidState,
+                            workspaceState = workspaceState,
                             wirelessState = wirelessState,
                             overlayPermissionGranted = uiState.overlayPermissionGranted,
                             isStartingBridge = uiState.isStartingBridge,
@@ -331,18 +331,24 @@ fun RishPadApp(viewModel: MainViewModel = viewModel()) {
                             onNavigateToScripts = { viewModel.selectTab(AppTab.SHIZUKU_SCRIPTS) }
                         )
 
-                        AppTab.UHID_BUS -> UhidTelemetryScreen(
-                            uhidState = uhidState,
-                            onSensitivityChange = viewModel::updateSensitivity,
-                            onAccelerationChange = viewModel::updateAcceleration,
-                            onNaturalScrollChange = viewModel::updateNaturalScroll,
-                            onBusTypeChange = viewModel::updateBusType,
-                            onSizePresetChange = viewModel::updateSizePreset,
-                            onSyncNativeApiChange = viewModel::updateSyncNativeApiConfig,
-                            onSyncNativeApiNow = viewModel::syncNowToNativeAndroidConfig,
-                            onTrackpadLongPressChange = viewModel::updateTrackpadLongPress,
-                            onTwoClickSwipeChange = viewModel::updateTwoClickSwipe
-                        )
+                        AppTab.UHID_BUS -> {
+                            val hudState by viewModel.hudState.collectAsStateWithLifecycle()
+                            val telemetryLog by viewModel.telemetryLog.collectAsStateWithLifecycle()
+                            UhidTelemetryScreen(
+                                workspaceState = workspaceState,
+                                hudState = hudState,
+                                telemetryLog = telemetryLog,
+                                onSensitivityChange = viewModel::updateSensitivity,
+                                onAccelerationChange = viewModel::updateAcceleration,
+                                onNaturalScrollChange = viewModel::updateNaturalScroll,
+                                onBusTypeChange = viewModel::updateBusType,
+                                onSizePresetChange = viewModel::updateSizePreset,
+                                onSyncNativeApiChange = viewModel::updateSyncNativeApiConfig,
+                                onSyncNativeApiNow = viewModel::syncNowToNativeAndroidConfig,
+                                onTrackpadLongPressChange = viewModel::updateTrackpadLongPress,
+                                onTwoClickSwipeChange = viewModel::updateTwoClickSwipe
+                            )
+                        }
 
                         AppTab.SHIZUKU_SCRIPTS -> ShizukuRishScreen(
                             selectedScript = uiState.selectedScript,

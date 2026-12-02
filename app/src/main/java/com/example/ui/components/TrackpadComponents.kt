@@ -64,12 +64,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PointMode
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.testTag
@@ -79,9 +83,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.uhid.HidKeyCodes
 import com.example.uhid.InputSizePreset
@@ -112,11 +116,10 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun VirtualTrackpadSurface(
-    lastDx: Int,
-    lastDy: Int,
-    lastReportHex: String,
     compact: Boolean = false,
     heightDp: Dp? = null,
+    fillMaxHeightMode: Boolean = false,
+    transparentScreenMode: Boolean = false,
     sizePreset: InputSizePreset = InputSizePreset.NORMAL_NATIVE,
     nativeConfig: NativeApiConfig = NativeApiConfig(),
     longPressToHoldEnabled: Boolean = true,
@@ -135,21 +138,41 @@ fun VirtualTrackpadSurface(
     val doubleTapMs = nativeConfig.doubleTapTimeoutMs.coerceIn(180L, 450L)
     val tapMaxMs = nativeConfig.tapTimeoutMs.coerceAtLeast(180L)
     val longPressMs = nativeConfig.longPressTimeoutMs.coerceIn(250L, 1200L)
+    val cornerRadius = if (fillMaxHeightMode) 0.dp else 16.dp
+    val surfaceShape = RoundedCornerShape(cornerRadius)
 
-    Box(
-        modifier = modifier
+    val sizeModifier = if (fillMaxHeightMode) {
+        modifier.fillMaxSize()
+    } else {
+        modifier
             .fillMaxWidth()
             .height(resolvedHeight)
-            .clip(RoundedCornerShape(16.dp))
-            .background(
-                Brush.radialGradient(
-                    colors = listOf(ObsidianSurfaceHigh, ObsidianSurface)
-                )
+    }
+
+    val backgroundModifier = if (transparentScreenMode) {
+        Modifier.background(Color.Transparent)
+    } else {
+        Modifier.background(
+            Brush.radialGradient(
+                colors = listOf(ObsidianSurfaceHigh, ObsidianSurface)
             )
+        )
+    }
+
+    val borderColor = when {
+        holdBadgeActive -> EmeraldSignal
+        transparentScreenMode -> CyanElectric.copy(alpha = 0.42f)
+        else -> ObsidianOutline
+    }
+
+    Box(
+        modifier = sizeModifier
+            .clip(surfaceShape)
+            .then(backgroundModifier)
             .border(
-                width = 1.dp,
-                color = if (holdBadgeActive) EmeraldSignal else ObsidianOutline,
-                shape = RoundedCornerShape(16.dp)
+                width = if (transparentScreenMode) 1.5.dp else 1.dp,
+                color = borderColor,
+                shape = surfaceShape
             )
             .testTag(testTagName)
             .semantics { contentDescription = cdText }
@@ -170,6 +193,7 @@ fun VirtualTrackpadSurface(
                         var totalTravel = 0f
                         var maxPointers = 1
                         var lastCentroid = firstDown.position
+                        var lastTrailAnchor = firstDown.position
                         activePointerPos = firstDown.position
                         trailPoints.clear()
                         trailPoints.add(firstDown.position)
@@ -198,7 +222,11 @@ fun VirtualTrackpadSurface(
                                 if (maxPointers > 1) {
                                     longPressJob?.cancel()
                                 }
-                                val centroid = pressed.fold(Offset.Zero) { acc, c -> acc + c.position } / pressed.size.toFloat()
+                                val centroid = if (pressed.size == 1) {
+                                    pressed[0].position
+                                } else {
+                                    pressed.fold(Offset.Zero) { acc, c -> acc + c.position } / pressed.size.toFloat()
+                                }
                                 val delta = centroid - lastCentroid
 
                                 if (pressed.any { it.positionChanged() } && (delta.x != 0f || delta.y != 0f)) {
@@ -212,8 +240,11 @@ fun VirtualTrackpadSurface(
                                         UhidBusEngine.dispatchTrackpadDelta(delta.x, delta.y)
                                     }
                                     activePointerPos = centroid
-                                    trailPoints.add(centroid)
-                                    if (trailPoints.size > 16) trailPoints.removeAt(0)
+                                    if (hypot(centroid.x - lastTrailAnchor.x, centroid.y - lastTrailAnchor.y) >= 10f) {
+                                        trailPoints.add(centroid)
+                                        if (trailPoints.size > 12) trailPoints.removeAt(0)
+                                        lastTrailAnchor = centroid
+                                    }
                                 }
 
                                 lastCentroid = centroid
@@ -241,94 +272,152 @@ fun VirtualTrackpadSurface(
                 }
             }
     ) {
-        // Dot matrix capacitive grid & finger trail
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val step = 22.dp.toPx()
-            var x = step
-            while (x < size.width) {
-                var y = step
-                while (y < size.height) {
-                    drawCircle(
-                        color = ObsidianOutline.copy(alpha = 0.45f),
-                        radius = 1.3.dp.toPx(),
-                        center = Offset(x, y)
-                    )
-                    y += step
-                }
-                x += step
-            }
-
-            if (trailPoints.size >= 2) {
-                for (i in 1 until trailPoints.size) {
-                    val alpha = i.toFloat() / trailPoints.size
-                    drawLine(
-                        color = CyanElectric.copy(alpha = alpha * 0.55f),
-                        start = trailPoints[i - 1],
-                        end = trailPoints[i],
-                        strokeWidth = 3.dp.toPx()
-                    )
-                }
-            }
-
-            activePointerPos?.let { pos ->
-                val ringColor = if (holdBadgeActive) EmeraldSignal else CyanElectric
-                drawCircle(
-                    color = ringColor.copy(alpha = 0.24f),
-                    radius = if (holdBadgeActive) 30.dp.toPx() else 24.dp.toPx(),
-                    center = pos
-                )
-                drawCircle(
-                    color = ringColor,
-                    radius = 6.dp.toPx(),
-                    center = pos
-                )
-            }
+        // Static cached dot matrix grid (computed only on resize, skipped in transparent screen-pad mode)
+        if (!transparentScreenMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawWithCache {
+                        val step = 24.dp.toPx()
+                        val dots = ArrayList<Offset>(((size.width / step).toInt() + 1) * ((size.height / step).toInt() + 1))
+                        var x = step
+                        while (x < size.width) {
+                            var y = step
+                            while (y < size.height) {
+                                dots.add(Offset(x, y))
+                                y += step
+                            }
+                            x += step
+                        }
+                        val dotColor = ObsidianOutline.copy(alpha = 0.42f)
+                        val dotStroke = 2.6.dp.toPx()
+                        onDrawBehind {
+                            if (dots.isNotEmpty()) {
+                                drawPoints(
+                                    points = dots,
+                                    pointMode = PointMode.Points,
+                                    color = dotColor,
+                                    strokeWidth = dotStroke,
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                        }
+                    }
+            )
         }
 
+        // Dynamic touch trail & ring (invalidates draw phase only when finger moves)
+        TrackpadTouchOverlayCanvas(
+            trailPoints = trailPoints,
+            activePointerPosProvider = { activePointerPos },
+            holdActiveProvider = { holdBadgeActive }
+        )
+
         // Top-left gesture guide label
-        Row(
+        Surface(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            color = if (transparentScreenMode) ObsidianBg.copy(alpha = 0.72f) else Color.Transparent,
+            shape = RoundedCornerShape(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.TouchApp,
-                contentDescription = null,
-                tint = (if (holdBadgeActive) EmeraldSignal else CyanElectric).copy(alpha = 0.85f),
-                modifier = Modifier.size(14.dp)
-            )
-            Text(
-                text = if (holdBadgeActive) {
-                    holdBadgeText
-                } else {
-                    "1F GUIDE · 2-CLICK SWIPE · HOLD LMB · 2F SCROLL"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = if (holdBadgeActive) EmeraldSignal else TextMuted,
-                fontSize = 10.sp
-            )
+            Row(
+                modifier = Modifier.padding(
+                    horizontal = if (transparentScreenMode) 8.dp else 0.dp,
+                    vertical = if (transparentScreenMode) 4.dp else 0.dp
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.TouchApp,
+                    contentDescription = null,
+                    tint = (if (holdBadgeActive) EmeraldSignal else CyanElectric).copy(alpha = 0.85f),
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = when {
+                        holdBadgeActive -> holdBadgeText
+                        transparentScreenMode -> "SCREEN PAD ACTIVE · 1F GUIDE · 2-CLICK SWIPE · HOLD LMB · 2F SCROLL"
+                        else -> "1F GUIDE · 2-CLICK SWIPE · HOLD LMB · 2F SCROLL"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (holdBadgeActive) EmeraldSignal else if (transparentScreenMode) TextSecondary else TextMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
-        // Bottom-right live UHID packet badge
-        Surface(
+        // Bottom-right isolated live UHID packet badge (collects throttled hudState)
+        TrackpadHudBadge(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(8.dp),
-            color = ObsidianBg.copy(alpha = 0.82f),
-            shape = RoundedCornerShape(8.dp)
-        ) {
-            Text(
-                text = "dX:$lastDx dY:$lastDy · $lastReportHex",
-                style = MaterialTheme.typography.labelSmall,
-                color = CyanElectric,
-                fontFamily = JetBrainsMonoFamily,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            transparentScreenMode = transparentScreenMode
+        )
+    }
+}
+
+@Composable
+private fun TrackpadTouchOverlayCanvas(
+    trailPoints: List<Offset>,
+    activePointerPosProvider: () -> Offset?,
+    holdActiveProvider: () -> Boolean
+) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val count = trailPoints.size
+        val holdActive = holdActiveProvider()
+        val ringColor = if (holdActive) EmeraldSignal else CyanElectric
+        if (count >= 2) {
+            val strokeW = 2.8.dp.toPx()
+            for (i in 1 until count) {
+                val alpha = (i.toFloat() / count) * 0.52f
+                drawLine(
+                    color = ringColor.copy(alpha = alpha),
+                    start = trailPoints[i - 1],
+                    end = trailPoints[i],
+                    strokeWidth = strokeW,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+        activePointerPosProvider()?.let { pos ->
+            drawCircle(
+                color = ringColor.copy(alpha = 0.24f),
+                radius = if (holdActive) 28.dp.toPx() else 22.dp.toPx(),
+                center = pos
+            )
+            drawCircle(
+                color = ringColor,
+                radius = 5.5.dp.toPx(),
+                center = pos
             )
         }
+    }
+}
+
+@Composable
+private fun TrackpadHudBadge(
+    modifier: Modifier = Modifier,
+    transparentScreenMode: Boolean = false
+) {
+    val hudState by UhidBusEngine.hudState.collectAsStateWithLifecycle()
+    Surface(
+        modifier = modifier,
+        color = ObsidianBg.copy(alpha = if (transparentScreenMode) 0.74f else 0.82f),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Text(
+            text = "dX:${hudState.lastMouseDx} dY:${hudState.lastMouseDy} · ${hudState.lastReportHex}",
+            style = MaterialTheme.typography.labelSmall,
+            color = CyanElectric,
+            fontFamily = JetBrainsMonoFamily,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
     }
 }
 
@@ -385,7 +474,7 @@ fun MouseButtonAndKeyboardBar(
             onPressChange = { pressed -> UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_RIGHT, pressed) }
         )
 
-        // Dedicated Keyboard Button
+        // Dedicated Keyboard Button (100% independent from trackpad visibility)
         FilledTonalButton(
             onClick = onToggleKeyboard,
             modifier = Modifier
@@ -414,7 +503,7 @@ fun MouseButtonAndKeyboardBar(
 }
 
 @Composable
-private fun MouseHoldKey(
+fun MouseHoldKey(
     label: String,
     active: Boolean,
     buttonHeight: Dp,
@@ -463,6 +552,34 @@ private data class GboardKeySpec(
     val usageCode: Int,
     val extraMod: Int = 0
 )
+
+/**
+ * Isolated wrapper around VirtualKeyboardDeck that subscribes only to keyboardState,
+ * preventing trackpad/cursor updates from recomposing the keyboard keys.
+ */
+@Composable
+fun IsolatedVirtualKeyboardDeck(
+    compact: Boolean = false,
+    dockedBottom: Boolean = true,
+    showQuickTextInput: Boolean = true,
+    onDismissKeyboard: (() -> Unit)? = { UhidBusEngine.setVirtualKeyboardOpen(false) },
+    modifier: Modifier = Modifier
+) {
+    val kbdState by UhidBusEngine.keyboardState.collectAsStateWithLifecycle()
+    VirtualKeyboardDeck(
+        visible = kbdState.virtualKeyboardOpen,
+        activeModifiersMask = kbdState.activeModifiersMask,
+        activeHeldKeys = kbdState.activeHeldKeys,
+        lastHoldDurationMs = kbdState.lastHoldDurationMs,
+        compact = compact,
+        dockedBottom = dockedBottom,
+        sizePreset = kbdState.sizePreset,
+        nativeConfig = kbdState.nativeConfig,
+        showQuickTextInput = showQuickTextInput,
+        onDismissKeyboard = onDismissKeyboard,
+        modifier = modifier
+    )
+}
 
 /**
  * Mobile Gboard-aligned Virtual UHID Keyboard Deck.
@@ -1701,12 +1818,40 @@ private fun HidHoldDeckIconKey(
 }
 
 /**
- * Tactical Virtual Mouse Cursor rendered at decoded UHID coordinates.
+ * Self-contained Guider Cursor overlay subscribing ONLY to cursorState and positioning
+ * via RenderThread graphicsLayer translation (zero measure/layout passes during movement).
+ */
+@Composable
+fun GuiderCursorOverlay(
+    stageWidthPx: Float,
+    stageHeightPx: Float,
+    showCoordPill: Boolean = true,
+    nativeDefaultStyle: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val cursor by UhidBusEngine.cursorState.collectAsStateWithLifecycle()
+    val w = stageWidthPx.coerceAtLeast(1f)
+    val h = stageHeightPx.coerceAtLeast(1f)
+    VirtualMouseCursor(
+        xPxProvider = { cursor.cursorNormX * w },
+        yPxProvider = { cursor.cursorNormY * h },
+        activeButtonsMask = cursor.activeButtonsMask,
+        clickPulseId = cursor.lastClickPulseId,
+        clickLabel = cursor.lastClickLabel,
+        showCoordPill = showCoordPill,
+        nativeDefaultStyle = nativeDefaultStyle,
+        modifier = modifier
+    )
+}
+
+/**
+ * Tactical Virtual Mouse Cursor rendered at decoded UHID coordinates using
+ * GPU graphicsLayer translation and cached vector Path.
  */
 @Composable
 fun VirtualMouseCursor(
-    xPx: Float,
-    yPx: Float,
+    xPxProvider: () -> Float,
+    yPxProvider: () -> Float,
     activeButtonsMask: Int,
     clickPulseId: Long,
     clickLabel: String,
@@ -1740,45 +1885,59 @@ fun VirtualMouseCursor(
 
     Box(
         modifier = modifier
-            .offset { IntOffset(xPx.roundToInt(), yPx.roundToInt()) }
+            .graphicsLayer {
+                translationX = xPxProvider()
+                translationY = yPxProvider()
+            }
             .semantics { contentDescription = cursorDesc }
     ) {
-        Canvas(modifier = Modifier.size(44.dp)) {
-            if (pulseAlpha.value > 0.01f) {
-                drawCircle(
-                    color = (if (nativeDefaultStyle) Color.White else EmeraldSignal).copy(alpha = pulseAlpha.value),
-                    radius = pulseRadius.value,
-                    center = Offset(4f, 4f),
-                    style = Stroke(width = 2.5.dp.toPx())
-                )
-            }
-
-            // Sharp pointer arrow tip at (2, 2)
-            val arrow = Path().apply {
-                moveTo(2f, 2f)
-                lineTo(2f, 24.dp.toPx())
-                lineTo(8.5.dp.toPx(), 18.5.dp.toPx())
-                lineTo(13.5.dp.toPx(), 27.dp.toPx())
-                lineTo(17.dp.toPx(), 25.dp.toPx())
-                lineTo(12.dp.toPx(), 16.5.dp.toPx())
-                lineTo(20.dp.toPx(), 16.5.dp.toPx())
-                close()
-            }
-            if (nativeDefaultStyle) {
-                drawPath(path = arrow, color = Color.White, style = Stroke(width = 3.2.dp.toPx()))
-                drawPath(path = arrow, color = pointerColor)
-            } else {
-                drawPath(path = arrow, color = ObsidianBg)
-                drawPath(path = arrow, color = Color.White, style = Stroke(width = 1.6.dp.toPx()))
-                drawPath(path = arrow, color = pointerColor.copy(alpha = 0.92f))
-            }
-        }
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .drawWithCache {
+                    val arrow = Path().apply {
+                        moveTo(2f, 2f)
+                        lineTo(2f, 24.dp.toPx())
+                        lineTo(8.5.dp.toPx(), 18.5.dp.toPx())
+                        lineTo(13.5.dp.toPx(), 27.dp.toPx())
+                        lineTo(17.dp.toPx(), 25.dp.toPx())
+                        lineTo(12.dp.toPx(), 16.5.dp.toPx())
+                        lineTo(20.dp.toPx(), 16.5.dp.toPx())
+                        close()
+                    }
+                    val nativeStroke = Stroke(width = 3.2.dp.toPx())
+                    val hudStroke = Stroke(width = 1.6.dp.toPx())
+                    val ringStroke = Stroke(width = 2.5.dp.toPx())
+                    val pulseBaseColor = if (nativeDefaultStyle) Color.White else EmeraldSignal
+                    onDrawBehind {
+                        if (pulseAlpha.value > 0.01f) {
+                            drawCircle(
+                                color = pulseBaseColor.copy(alpha = pulseAlpha.value),
+                                radius = pulseRadius.value,
+                                center = Offset(4f, 4f),
+                                style = ringStroke
+                            )
+                        }
+                        if (nativeDefaultStyle) {
+                            drawPath(path = arrow, color = Color.White, style = nativeStroke)
+                            drawPath(path = arrow, color = pointerColor)
+                        } else {
+                            drawPath(path = arrow, color = ObsidianBg)
+                            drawPath(path = arrow, color = Color.White, style = hudStroke)
+                            drawPath(path = arrow, color = pointerColor.copy(alpha = 0.92f))
+                        }
+                    }
+                }
+        )
 
         if (showCoordPill) {
             val pillAccent = if (nativeDefaultStyle) CyanElectric else pointerColor
             Surface(
                 modifier = Modifier
-                    .offset(x = 20.dp, y = 20.dp)
+                    .graphicsLayer {
+                        translationX = 20.dp.toPx()
+                        translationY = 20.dp.toPx()
+                    }
                     .border(1.dp, pillAccent.copy(alpha = 0.65f), RoundedCornerShape(6.dp)),
                 color = ObsidianBg.copy(alpha = 0.88f),
                 shape = RoundedCornerShape(6.dp)

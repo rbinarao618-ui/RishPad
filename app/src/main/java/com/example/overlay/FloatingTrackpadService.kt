@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,10 +41,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DragIndicator
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -61,8 +65,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.setViewTreeLifecycleOwner
@@ -70,17 +77,22 @@ import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.MainActivity
 import com.example.R
+import com.example.uhid.DaemonBridgeMode
 import com.example.uhid.UhidBusEngine
+import com.example.uhid.UhidProtocol
+import com.example.ui.components.GuiderCursorOverlay
 import com.example.ui.components.MouseButtonAndKeyboardBar
+import com.example.ui.components.MouseHoldKey
 import com.example.ui.components.VirtualKeyboardDeck
-import com.example.ui.components.VirtualMouseCursor
 import com.example.ui.components.VirtualTrackpadSurface
+import com.example.ui.theme.AmberPulse
 import com.example.ui.theme.CyanElectric
 import com.example.ui.theme.EmeraldSignal
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianSurfaceElevated
+import com.example.ui.theme.ObsidianSurfaceHigh
 import com.example.ui.theme.RishPadTheme
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
@@ -90,15 +102,17 @@ import kotlinx.coroutines.delay
 class FloatingTrackpadService : Service() {
 
     private lateinit var windowManager: WindowManager
+    private var screenPadView: ComposeView? = null
     private var cursorView: ComposeView? = null
     private var trackpadView: ComposeView? = null
     private var keyboardView: ComposeView? = null
+    private var screenPadLifecycleOwner: OverlayLifecycleOwner? = null
     private var cursorLifecycleOwner: OverlayLifecycleOwner? = null
     private var trackpadLifecycleOwner: OverlayLifecycleOwner? = null
     private var keyboardLifecycleOwner: OverlayLifecycleOwner? = null
+    private var screenPadParams: WindowManager.LayoutParams? = null
     private var trackpadParams: WindowManager.LayoutParams? = null
     private var keyboardParams: WindowManager.LayoutParams? = null
-    private var minimized by mutableStateOf(false)
     private var screenWidthPx by mutableFloatStateOf(1080f)
     private var screenHeightPx by mutableFloatStateOf(1920f)
     private var screenWidthDp by mutableFloatStateOf(360f)
@@ -116,6 +130,11 @@ class FloatingTrackpadService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         updateDisplayMetrics()
+        screenPadParams?.let { params ->
+            screenPadView?.let { view ->
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+        }
         trackpadParams?.let { params ->
             params.x = params.x.coerceIn(0, (screenWidthPx * 0.72f).roundToInt())
             params.y = params.y.coerceIn(0, (screenHeightPx * 0.72f).roundToInt())
@@ -164,7 +183,7 @@ class FloatingTrackpadService : Service() {
 
         startForegroundCompat()
 
-        if (cursorView == null && trackpadView == null && keyboardView == null) {
+        if (screenPadView == null && cursorView == null && trackpadView == null && keyboardView == null) {
             attachOverlays()
         }
         UhidBusEngine.setOverlayRunning(true)
@@ -173,6 +192,7 @@ class FloatingTrackpadService : Service() {
 
     override fun onDestroy() {
         detachOverlays()
+        UhidBusEngine.setTrackpadHidden(false)
         UhidBusEngine.setOverlayRunning(false)
         super.onDestroy()
     }
@@ -231,50 +251,67 @@ class FloatingTrackpadService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        // 1. Non-touchable full-screen Virtual Mouse Guider Cursor Overlay
-        val cursorParams = WindowManager.LayoutParams(
+        // 1. Bottom-most Window: Transparent Full-Screen Trackpad Surface (added FIRST so bar, keyboard, and cursor stay on top)
+        val sParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
+        screenPadParams = sParams
 
-        val cOwner = OverlayLifecycleOwner().apply { performAttach() }
-        cursorLifecycleOwner = cOwner
-        cursorView = ComposeView(this).apply {
-            setViewTreeLifecycleOwner(cOwner)
-            setViewTreeSavedStateRegistryOwner(cOwner)
-            setViewTreeViewModelStoreOwner(cOwner)
+        val sOwner = OverlayLifecycleOwner().apply { performAttach() }
+        screenPadLifecycleOwner = sOwner
+        screenPadView = ComposeView(this).apply {
+            visibility = View.GONE
+            setViewTreeLifecycleOwner(sOwner)
+            setViewTreeSavedStateRegistryOwner(sOwner)
+            setViewTreeViewModelStoreOwner(sOwner)
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 RishPadTheme {
-                    val state by UhidBusEngine.state.collectAsStateWithLifecycle()
-                    val nativeOsCursorActive =
-                        state.bridgeMode == com.example.uhid.DaemonBridgeMode.KERN_UHID &&
-                            state.preferNativeDefaultCursor
-                    if (!nativeOsCursorActive) {
+                    val wsState by UhidBusEngine.workspaceState.collectAsStateWithLifecycle()
+                    val screenPadActive = wsState.screenTrackpadMode && wsState.overlayRunning
+
+                    LaunchedEffect(screenPadActive) {
+                        val spView = screenPadView ?: return@LaunchedEffect
+                        if (screenPadActive) {
+                            sParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            spView.visibility = View.VISIBLE
+                            runCatching { windowManager.updateViewLayout(spView, sParams) }
+                        } else {
+                            sParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            spView.visibility = View.GONE
+                            runCatching { windowManager.updateViewLayout(spView, sParams) }
+                        }
+                    }
+
+                    if (screenPadActive) {
                         Box(modifier = Modifier.fillMaxSize()) {
-                            VirtualMouseCursor(
-                                xPx = state.cursorNormX * screenWidthPx,
-                                yPx = state.cursorNormY * screenHeightPx,
-                                activeButtonsMask = state.activeButtonsMask,
-                                clickPulseId = state.lastClickPulseId,
-                                clickLabel = state.lastClickLabel,
-                                showCoordPill = state.bridgeMode != com.example.uhid.DaemonBridgeMode.A11Y_BRIDGE,
-                                nativeDefaultStyle = true
+                            VirtualTrackpadSurface(
+                                compact = false,
+                                fillMaxHeightMode = true,
+                                transparentScreenMode = true,
+                                sizePreset = wsState.sizePreset,
+                                nativeConfig = wsState.nativeConfig,
+                                longPressToHoldEnabled = wsState.trackpadLongPressEnabled,
+                                twoClickSwipeEnabled = wsState.twoClickSwipeEnabled,
+                                testTagName = "screen_overlay_trackpad"
                             )
                         }
                     }
                 }
             }
         }
-        windowManager.addView(cursorView, cursorParams)
+        windowManager.addView(screenPadView, sParams)
 
-        // 2. Draggable Floating Trackpad + Mouse Buttons + Keyboard Toggle Overlay
+        // 2. Draggable Floating Trackpad / Compact Control Bar / Minimized Pill (sits ABOVE screenPadView)
         val tParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -285,7 +322,7 @@ class FloatingTrackpadService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = (screenWidthPx * 0.05f).roundToInt()
-            y = (screenHeightPx * if (isLandscape) 0.08f else 0.24f).roundToInt()
+            y = (screenHeightPx * if (isLandscape) 0.08f else 0.14f).roundToInt()
         }
         trackpadParams = tParams
 
@@ -299,11 +336,9 @@ class FloatingTrackpadService : Service() {
             setContent {
                 RishPadTheme {
                     FloatingTrackpadCard(
-                        minimized = minimized,
                         isLandscape = isLandscape,
                         screenWidthDp = screenWidthDp,
                         screenHeightDp = screenHeightDp,
-                        onToggleMinimize = { minimized = !minimized },
                         onDragWindow = { dx, dy ->
                             tParams.x = (tParams.x + dx.roundToInt()).coerceIn(0, (screenWidthPx * 0.85f).roundToInt())
                             tParams.y = (tParams.y + dy.roundToInt()).coerceIn(0, (screenHeightPx * 0.85f).roundToInt())
@@ -316,7 +351,7 @@ class FloatingTrackpadService : Service() {
         }
         windowManager.addView(trackpadView, tParams)
 
-        // 3. Dedicated Mobile Gboard-style Bottom-Docked Full-Width Keyboard Overlay
+        // 3. Dedicated Mobile Gboard-style Bottom-Docked Full-Width Keyboard Overlay (100% independent of trackpad hiding)
         val kParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -341,8 +376,8 @@ class FloatingTrackpadService : Service() {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 RishPadTheme {
-                    val state by UhidBusEngine.state.collectAsStateWithLifecycle()
-                    val shouldShowKeyboard = state.virtualKeyboardOpen && !minimized
+                    val kbdState by UhidBusEngine.keyboardState.collectAsStateWithLifecycle()
+                    val shouldShowKeyboard = kbdState.virtualKeyboardOpen
 
                     LaunchedEffect(shouldShowKeyboard) {
                         val kbView = keyboardView ?: return@LaunchedEffect
@@ -355,7 +390,7 @@ class FloatingTrackpadService : Service() {
                                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             runCatching { windowManager.updateViewLayout(kbView, kParams) }
                             delay(190)
-                            if (!UhidBusEngine.state.value.virtualKeyboardOpen || minimized) {
+                            if (!UhidBusEngine.keyboardState.value.virtualKeyboardOpen) {
                                 kbView.visibility = View.GONE
                             }
                         }
@@ -367,39 +402,83 @@ class FloatingTrackpadService : Service() {
                     ) {
                         VirtualKeyboardDeck(
                             visible = shouldShowKeyboard,
-                            activeModifiersMask = state.activeModifiersMask,
-                            activeHeldKeys = state.activeHeldKeys,
-                            lastHoldDurationMs = state.lastHoldDurationMs,
+                            activeModifiersMask = kbdState.activeModifiersMask,
+                            activeHeldKeys = kbdState.activeHeldKeys,
+                            lastHoldDurationMs = kbdState.lastHoldDurationMs,
                             compact = isLandscape,
                             dockedBottom = true,
-                            sizePreset = state.sizePreset,
-                            nativeConfig = state.nativeConfig,
+                            sizePreset = kbdState.sizePreset,
+                            nativeConfig = kbdState.nativeConfig,
                             showQuickTextInput = false,
                             onDismissKeyboard = { UhidBusEngine.setVirtualKeyboardOpen(false) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .widthIn(max = (920f * state.sizePreset.uiScale).coerceIn(780f, 1120f).dp)
+                                .widthIn(max = (920f * kbdState.sizePreset.uiScale).coerceIn(780f, 1120f).dp)
                         )
                     }
                 }
             }
         }
         windowManager.addView(keyboardView, kParams)
+
+        // 4. Top-most Non-touchable Virtual Mouse Guider Cursor Overlay (uses graphicsLayer via GuiderCursorOverlay)
+        val cursorParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+
+        val cOwner = OverlayLifecycleOwner().apply { performAttach() }
+        cursorLifecycleOwner = cOwner
+        cursorView = ComposeView(this).apply {
+            setViewTreeLifecycleOwner(cOwner)
+            setViewTreeSavedStateRegistryOwner(cOwner)
+            setViewTreeViewModelStoreOwner(cOwner)
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                RishPadTheme {
+                    val wsState by UhidBusEngine.workspaceState.collectAsStateWithLifecycle()
+                    val nativeOsCursorActive =
+                        wsState.bridgeMode == DaemonBridgeMode.KERN_UHID &&
+                            wsState.preferNativeDefaultCursor
+                    if (!nativeOsCursorActive) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            GuiderCursorOverlay(
+                                stageWidthPx = screenWidthPx,
+                                stageHeightPx = screenHeightPx,
+                                showCoordPill = wsState.bridgeMode != DaemonBridgeMode.A11Y_BRIDGE,
+                                nativeDefaultStyle = true
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        windowManager.addView(cursorView, cursorParams)
     }
 
     private fun detachOverlays() {
-        cursorView?.let { runCatching { windowManager.removeView(it) } }
+        screenPadView?.let { runCatching { windowManager.removeView(it) } }
         trackpadView?.let { runCatching { windowManager.removeView(it) } }
         keyboardView?.let { runCatching { windowManager.removeView(it) } }
-        cursorLifecycleOwner?.performDetach()
+        cursorView?.let { runCatching { windowManager.removeView(it) } }
+        screenPadLifecycleOwner?.performDetach()
         trackpadLifecycleOwner?.performDetach()
         keyboardLifecycleOwner?.performDetach()
-        cursorView = null
+        cursorLifecycleOwner?.performDetach()
+        screenPadView = null
         trackpadView = null
         keyboardView = null
-        cursorLifecycleOwner = null
+        cursorView = null
+        screenPadLifecycleOwner = null
         trackpadLifecycleOwner = null
         keyboardLifecycleOwner = null
+        cursorLifecycleOwner = null
     }
 
     companion object {
@@ -424,17 +503,16 @@ class FloatingTrackpadService : Service() {
 
 @Composable
 private fun FloatingTrackpadCard(
-    minimized: Boolean,
     isLandscape: Boolean,
     screenWidthDp: Float,
     screenHeightDp: Float,
-    onToggleMinimize: () -> Unit,
     onDragWindow: (Float, Float) -> Unit,
     onClose: () -> Unit
 ) {
-    val state by UhidBusEngine.state.collectAsStateWithLifecycle()
+    val wsState by UhidBusEngine.workspaceState.collectAsStateWithLifecycle()
 
-    if (minimized) {
+    // State B: Trackpad Hidden -> Floating pill with independent Trackpad, Screen Pad, and Keyboard toggles
+    if (wsState.trackpadHidden) {
         Surface(
             modifier = Modifier
                 .pointerInput(Unit) {
@@ -443,7 +521,11 @@ private fun FloatingTrackpadCard(
                         onDragWindow(dragAmount.x, dragAmount.y)
                     }
                 }
-                .border(1.dp, CyanElectric.copy(alpha = 0.7f), CircleShape),
+                .border(
+                    width = 1.dp,
+                    color = if (wsState.screenTrackpadMode) EmeraldSignal else CyanElectric.copy(alpha = 0.7f),
+                    shape = CircleShape
+                ),
             color = ObsidianBg.copy(alpha = 0.94f),
             shape = CircleShape,
             shadowElevation = 10.dp
@@ -451,41 +533,217 @@ private fun FloatingTrackpadCard(
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Mouse,
-                    contentDescription = "Expand floating trackpad",
+                    contentDescription = "Show floating trackpad",
                     tint = CyanElectric,
                     modifier = Modifier
                         .size(22.dp)
-                        .clickable { onToggleMinimize() }
+                        .clickable { UhidBusEngine.setTrackpadHidden(false) }
                 )
+                Icon(
+                    imageVector = if (wsState.screenTrackpadMode) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                    contentDescription = "Toggle screen trackpad",
+                    tint = if (wsState.screenTrackpadMode) EmeraldSignal else TextPrimary,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clickable { UhidBusEngine.toggleScreenTrackpadMode() }
+                )
+                // Keyboard toggle works independently WITHOUT unhiding the trackpad
                 Icon(
                     imageVector = Icons.Rounded.Keyboard,
                     contentDescription = stringResource(R.string.cd_keyboard_toggle),
-                    tint = if (state.virtualKeyboardOpen) EmeraldSignal else TextPrimary,
+                    tint = if (wsState.virtualKeyboardOpen) EmeraldSignal else TextPrimary,
                     modifier = Modifier
                         .size(22.dp)
-                        .clickable {
-                            UhidBusEngine.setVirtualKeyboardOpen(true)
-                            onToggleMinimize()
-                        }
+                        .clickable { UhidBusEngine.toggleVirtualKeyboard() }
                 )
                 Icon(
                     imageVector = Icons.Rounded.OpenInFull,
-                    contentDescription = "Expand",
+                    contentDescription = "Expand floating trackpad",
                     tint = TextMuted,
                     modifier = Modifier
                         .size(18.dp)
-                        .clickable { onToggleMinimize() }
+                        .clickable { UhidBusEngine.setTrackpadHidden(false) }
                 )
             }
         }
         return
     }
 
-    val scale = state.sizePreset.uiScale
+    // State A: Full-Screen Trackpad Mode Active -> Compact floating top control bar
+    if (wsState.screenTrackpadMode) {
+        val barWidthDp = (screenWidthDp * 0.92f).coerceIn(290f, 520f)
+        Surface(
+            modifier = Modifier
+                .width(barWidthDp.dp)
+                .border(1.dp, EmeraldSignal.copy(alpha = 0.75f), RoundedCornerShape(16.dp)),
+            color = ObsidianBg.copy(alpha = 0.92f),
+            shape = RoundedCornerShape(16.dp),
+            shadowElevation = 14.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ObsidianSurfaceElevated)
+                        .pointerInput(Unit) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                onDragWindow(dragAmount.x, dragAmount.y)
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DragIndicator,
+                        contentDescription = stringResource(R.string.cd_drag_handle),
+                        tint = EmeraldSignal,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.TouchApp,
+                        contentDescription = null,
+                        tint = EmeraldSignal,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "SCREEN PAD ON",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = EmeraldSignal,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { UhidBusEngine.setScreenTrackpadMode(false) }
+                            .border(1.dp, AmberPulse.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
+                            .testTag("overlay_exit_screen_pad_button"),
+                        color = AmberPulse.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FullscreenExit,
+                                contentDescription = "Exit screen trackpad",
+                                tint = AmberPulse,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Exit Pad",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AmberPulse
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { UhidBusEngine.setTrackpadHidden(true) },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Remove,
+                            contentDescription = stringResource(R.string.cd_minimize_overlay),
+                            tint = TextMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.cd_close_overlay),
+                            tint = TextMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                // Compact mouse buttons + independent keyboard button
+                val lmbActive = (wsState.activeButtonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0
+                val mmbActive = (wsState.activeButtonsMask and UhidProtocol.MOUSE_BTN_MIDDLE) != 0
+                val rmbActive = (wsState.activeButtonsMask and UhidProtocol.MOUSE_BTN_RIGHT) != 0
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MouseHoldKey(
+                        label = "LMB",
+                        active = lmbActive,
+                        buttonHeight = 36.dp,
+                        modifier = Modifier.weight(1f),
+                        onPressChange = { down -> UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, down) }
+                    )
+                    MouseHoldKey(
+                        label = "MMB",
+                        active = mmbActive,
+                        buttonHeight = 36.dp,
+                        modifier = Modifier.weight(0.75f),
+                        onPressChange = { down -> UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_MIDDLE, down) }
+                    )
+                    MouseHoldKey(
+                        label = "RMB",
+                        active = rmbActive,
+                        buttonHeight = 36.dp,
+                        modifier = Modifier.weight(1f),
+                        onPressChange = { down -> UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_RIGHT, down) }
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { UhidBusEngine.toggleVirtualKeyboard() }
+                            .border(
+                                1.dp,
+                                if (wsState.virtualKeyboardOpen) CyanElectric else ObsidianOutline,
+                                RoundedCornerShape(10.dp)
+                            ),
+                        color = if (wsState.virtualKeyboardOpen) CyanElectric else ObsidianSurfaceHigh
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Keyboard,
+                                contentDescription = stringResource(R.string.cd_keyboard_toggle),
+                                tint = if (wsState.virtualKeyboardOpen) ObsidianBg else CyanElectric,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "KBD",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (wsState.virtualKeyboardOpen) ObsidianBg else CyanElectric
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // State C: Normal Floating Trackpad Card
+    val scale = wsState.sizePreset.uiScale
     val cardWidthDp = if (isLandscape) {
         (screenWidthDp * 0.48f * scale).coerceIn(290f, (screenWidthDp * 0.72f).coerceAtLeast(320f))
     } else {
@@ -508,7 +766,7 @@ private fun FloatingTrackpadCard(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Draggable Title Grip
+            // Draggable Title Grip + Screen Pad Mode + Independent Trackpad Hide + Close
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -536,15 +794,23 @@ private fun FloatingTrackpadCard(
                         style = MaterialTheme.typography.titleSmall,
                         color = TextPrimary
                     )
-                    Text(
-                        text = "${state.bridgeMode.label} · ${state.packetsSent} pkts",
-                        fontFamily = JetBrainsMonoFamily,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldSignal
+                    OverlayHudSubline(bridgeLabel = wsState.bridgeMode.label)
+                }
+                IconButton(
+                    onClick = { UhidBusEngine.setScreenTrackpadMode(true) },
+                    modifier = Modifier
+                        .size(32.dp)
+                        .testTag("overlay_screen_pad_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fullscreen,
+                        contentDescription = stringResource(R.string.cd_screen_trackpad_toggle),
+                        tint = CyanElectric,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
                 IconButton(
-                    onClick = onToggleMinimize,
+                    onClick = { UhidBusEngine.setTrackpadHidden(true) },
                     modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
@@ -568,29 +834,37 @@ private fun FloatingTrackpadCard(
             }
 
             VirtualTrackpadSurface(
-                lastDx = state.lastMouseDx,
-                lastDy = state.lastMouseDy,
-                lastReportHex = state.lastReportHex,
                 compact = true,
                 heightDp = if (isLandscape) {
                     (screenHeightDp * 0.34f * scale).coerceIn(96f, 190f).dp
                 } else {
-                    state.sizePreset.floatingTrackpadHeightDp.dp
+                    wsState.sizePreset.floatingTrackpadHeightDp.dp
                 },
-                sizePreset = state.sizePreset,
-                nativeConfig = state.nativeConfig,
-                longPressToHoldEnabled = state.trackpadLongPressEnabled,
-                twoClickSwipeEnabled = state.twoClickSwipeEnabled,
+                sizePreset = wsState.sizePreset,
+                nativeConfig = wsState.nativeConfig,
+                longPressToHoldEnabled = wsState.trackpadLongPressEnabled,
+                twoClickSwipeEnabled = wsState.twoClickSwipeEnabled,
                 testTagName = "floating_overlay_trackpad"
             )
 
             MouseButtonAndKeyboardBar(
-                activeButtonsMask = state.activeButtonsMask,
-                keyboardOpen = state.virtualKeyboardOpen,
+                activeButtonsMask = wsState.activeButtonsMask,
+                keyboardOpen = wsState.virtualKeyboardOpen,
                 onToggleKeyboard = { UhidBusEngine.toggleVirtualKeyboard() },
                 compact = true,
-                sizePreset = state.sizePreset
+                sizePreset = wsState.sizePreset
             )
         }
     }
+}
+
+@Composable
+private fun OverlayHudSubline(bridgeLabel: String) {
+    val hudState by UhidBusEngine.hudState.collectAsStateWithLifecycle()
+    Text(
+        text = "$bridgeLabel · ${hudState.packetsSent} pkts",
+        fontFamily = JetBrainsMonoFamily,
+        style = MaterialTheme.typography.labelSmall,
+        color = EmeraldSignal
+    )
 }

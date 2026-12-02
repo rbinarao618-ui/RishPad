@@ -14,10 +14,13 @@ import com.example.shizuku.ShellEnvironmentStatus
 import com.example.shizuku.ShellExecutionResult
 import com.example.shizuku.ShizukuAssetManager
 import com.example.uhid.InputSizePreset
+import com.example.uhid.TrackpadHudState
 import com.example.uhid.UhidBusEngine
 import com.example.uhid.UhidBusState
 import com.example.uhid.UhidBusType
 import com.example.uhid.UhidDaemonClient
+import com.example.uhid.UhidPacketRecord
+import com.example.uhid.WorkspaceUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -48,6 +51,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val shizukuAssets = ShizukuAssetManager(application)
 
     val uhidState: StateFlow<UhidBusState> = UhidBusEngine.state
+    val workspaceState: StateFlow<WorkspaceUiState> = UhidBusEngine.workspaceState
+    val hudState: StateFlow<TrackpadHudState> = UhidBusEngine.hudState
+    val telemetryLog: StateFlow<List<UhidPacketRecord>> = UhidBusEngine.telemetryLog
     val wirelessState: StateFlow<WirelessDebuggingState> = WirelessDebuggingManager.state
 
     private val _uiState = MutableStateFlow(MainUiState())

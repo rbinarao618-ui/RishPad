@@ -5,9 +5,7 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.ViewConfiguration
 import com.example.accessibility.RishPadAccessibilityService
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.cos
@@ -120,6 +118,8 @@ data class UhidBusState(
     val nativeConfig: NativeApiConfig = NativeApiConfig(),
     val trackpadLongPressEnabled: Boolean = true,
     val twoClickSwipeEnabled: Boolean = true,
+    val screenTrackpadMode: Boolean = false,
+    val trackpadHidden: Boolean = false,
     val packetsSent: Long = 0L,
     val bytesTransmitted: Long = 0L,
     val lastMouseDx: Int = 0,
@@ -137,6 +137,61 @@ data class UhidBusState(
     val telemetryLog: List<UhidPacketRecord> = emptyList()
 )
 
+data class CursorUiState(
+    val cursorNormX: Float = 0.5f,
+    val cursorNormY: Float = 0.45f,
+    val activeButtonsMask: Int = 0,
+    val lastClickPulseId: Long = 0L,
+    val lastClickLabel: String = ""
+)
+
+data class TrackpadHudState(
+    val cursorNormX: Float = 0.5f,
+    val cursorNormY: Float = 0.45f,
+    val lastMouseDx: Int = 0,
+    val lastMouseDy: Int = 0,
+    val lastReportHex: String = "01 00 00 00 00 00",
+    val scrollAccumulator: Float = 0f,
+    val packetsSent: Long = 0L,
+    val bytesTransmitted: Long = 0L
+)
+
+data class KeyboardUiState(
+    val virtualKeyboardOpen: Boolean = false,
+    val activeModifiersMask: Int = 0,
+    val activeHeldKeys: Set<Int> = emptySet(),
+    val lastHoldDurationMs: Long = 0L,
+    val lastKeyLabel: String = "IDLE",
+    val typedBuffer: String = "",
+    val sizePreset: InputSizePreset = InputSizePreset.NORMAL_NATIVE,
+    val nativeConfig: NativeApiConfig = NativeApiConfig()
+)
+
+data class WorkspaceUiState(
+    val deviceAttached: Boolean = false,
+    val deviceOpen: Boolean = false,
+    val deviceName: String = "RishPad Virtual Mouse & Keyboard",
+    val busType: UhidBusType = UhidBusType.BUS_USB,
+    val bridgeMode: DaemonBridgeMode = DaemonBridgeMode.SIM_LOOPBACK,
+    val kernelInputDeviceId: Int = -1,
+    val preferNativeDefaultCursor: Boolean = true,
+    val accessibilityBridgeActive: Boolean = false,
+    val activeButtonsMask: Int = 0,
+    val sensitivity: Float = 1.4f,
+    val accelerationEnabled: Boolean = true,
+    val naturalScroll: Boolean = false,
+    val sizePreset: InputSizePreset = InputSizePreset.NORMAL_NATIVE,
+    val syncNativeApiConfig: Boolean = true,
+    val nativeConfig: NativeApiConfig = NativeApiConfig(),
+    val trackpadLongPressEnabled: Boolean = true,
+    val twoClickSwipeEnabled: Boolean = true,
+    val screenTrackpadMode: Boolean = false,
+    val trackpadHidden: Boolean = false,
+    val signalGeneratorRunning: Boolean = false,
+    val virtualKeyboardOpen: Boolean = false,
+    val overlayRunning: Boolean = false
+)
+
 /**
  * Shared UHID Bus & Hardware Input Bridge Engine.
  * Encodes trackpad gestures & keyboard holds/taps into real struct uhid_event frames and forwards them to:
@@ -148,10 +203,32 @@ object UhidBusEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val packetIdGen = AtomicLong(1L)
     private val clickIdGen = AtomicLong(1L)
-    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     private val _state = MutableStateFlow(UhidBusState())
     val state: StateFlow<UhidBusState> = _state.asStateFlow()
+
+    private val _cursorState = MutableStateFlow(CursorUiState())
+    val cursorState: StateFlow<CursorUiState> = _cursorState.asStateFlow()
+
+    private val _hudState = MutableStateFlow(TrackpadHudState())
+    val hudState: StateFlow<TrackpadHudState> = _hudState.asStateFlow()
+
+    private val _keyboardState = MutableStateFlow(KeyboardUiState())
+    val keyboardState: StateFlow<KeyboardUiState> = _keyboardState.asStateFlow()
+
+    private val _workspaceState = MutableStateFlow(WorkspaceUiState())
+    val workspaceState: StateFlow<WorkspaceUiState> = _workspaceState.asStateFlow()
+
+    private val _telemetryLog = MutableStateFlow<List<UhidPacketRecord>>(emptyList())
+    val telemetryLog: StateFlow<List<UhidPacketRecord>> = _telemetryLog.asStateFlow()
+
+    private val telemetryLock = Any()
+    private val telemetryRing = ArrayDeque<UhidPacketRecord>(84)
+
+    @Volatile
+    private var lastHudEmitMs = 0L
+    @Volatile
+    private var lastTelemetryEmitMs = 0L
 
     private val keyStateLock = Any()
     private val mouseTapLock = Any()
@@ -168,6 +245,86 @@ object UhidBusEngine {
 
     init {
         attachVirtualDevice()
+    }
+
+    private fun updateMainState(
+        syncCursor: Boolean = false,
+        syncHud: Boolean = false,
+        forceHud: Boolean = false,
+        syncKeyboard: Boolean = false,
+        syncWorkspace: Boolean = false,
+        transform: (UhidBusState) -> UhidBusState
+    ): UhidBusState {
+        var snapshot = _state.value
+        _state.update { curr ->
+            val next = transform(curr)
+            snapshot = next
+            next
+        }
+        if (syncCursor) {
+            _cursorState.value = CursorUiState(
+                cursorNormX = snapshot.cursorNormX,
+                cursorNormY = snapshot.cursorNormY,
+                activeButtonsMask = snapshot.activeButtonsMask,
+                lastClickPulseId = snapshot.lastClickPulseId,
+                lastClickLabel = snapshot.lastClickLabel
+            )
+        }
+        if (syncHud) {
+            val now = System.currentTimeMillis()
+            if (forceHud || now - lastHudEmitMs >= 45L) {
+                lastHudEmitMs = now
+                _hudState.value = TrackpadHudState(
+                    cursorNormX = snapshot.cursorNormX,
+                    cursorNormY = snapshot.cursorNormY,
+                    lastMouseDx = snapshot.lastMouseDx,
+                    lastMouseDy = snapshot.lastMouseDy,
+                    lastReportHex = snapshot.lastReportHex,
+                    scrollAccumulator = snapshot.scrollAccumulator,
+                    packetsSent = snapshot.packetsSent,
+                    bytesTransmitted = snapshot.bytesTransmitted
+                )
+            }
+        }
+        if (syncKeyboard) {
+            _keyboardState.value = KeyboardUiState(
+                virtualKeyboardOpen = snapshot.virtualKeyboardOpen,
+                activeModifiersMask = snapshot.activeModifiersMask,
+                activeHeldKeys = snapshot.activeHeldKeys,
+                lastHoldDurationMs = snapshot.lastHoldDurationMs,
+                lastKeyLabel = snapshot.lastKeyLabel,
+                typedBuffer = snapshot.typedBuffer,
+                sizePreset = snapshot.sizePreset,
+                nativeConfig = snapshot.nativeConfig
+            )
+        }
+        if (syncWorkspace) {
+            _workspaceState.value = WorkspaceUiState(
+                deviceAttached = snapshot.deviceAttached,
+                deviceOpen = snapshot.deviceOpen,
+                deviceName = snapshot.deviceName,
+                busType = snapshot.busType,
+                bridgeMode = snapshot.bridgeMode,
+                kernelInputDeviceId = snapshot.kernelInputDeviceId,
+                preferNativeDefaultCursor = snapshot.preferNativeDefaultCursor,
+                accessibilityBridgeActive = snapshot.accessibilityBridgeActive,
+                activeButtonsMask = snapshot.activeButtonsMask,
+                sensitivity = snapshot.sensitivity,
+                accelerationEnabled = snapshot.accelerationEnabled,
+                naturalScroll = snapshot.naturalScroll,
+                sizePreset = snapshot.sizePreset,
+                syncNativeApiConfig = snapshot.syncNativeApiConfig,
+                nativeConfig = snapshot.nativeConfig,
+                trackpadLongPressEnabled = snapshot.trackpadLongPressEnabled,
+                twoClickSwipeEnabled = snapshot.twoClickSwipeEnabled,
+                screenTrackpadMode = snapshot.screenTrackpadMode,
+                trackpadHidden = snapshot.trackpadHidden,
+                signalGeneratorRunning = snapshot.signalGeneratorRunning,
+                virtualKeyboardOpen = snapshot.virtualKeyboardOpen,
+                overlayRunning = snapshot.overlayRunning
+            )
+        }
+        return snapshot
     }
 
     fun syncFromAndroidContext(context: Context, applySensitivityIfSynced: Boolean = true) {
@@ -197,7 +354,7 @@ object UhidBusEngine {
             isHighDpiDisplay = isHighDpi
         )
 
-        _state.update { curr ->
+        updateMainState(syncKeyboard = true, syncWorkspace = true) { curr ->
             val nextSensitivity = if (applySensitivityIfSynced && curr.syncNativeApiConfig) {
                 resolvedNative.nativePointerGain
             } else {
@@ -211,15 +368,15 @@ object UhidBusEngine {
     }
 
     fun setPreferNativeDefaultCursor(prefer: Boolean) {
-        _state.update { it.copy(preferNativeDefaultCursor = prefer) }
+        updateMainState(syncWorkspace = true) { it.copy(preferNativeDefaultCursor = prefer) }
     }
 
     fun setSizePreset(preset: InputSizePreset) {
-        _state.update { it.copy(sizePreset = preset) }
+        updateMainState(syncKeyboard = true, syncWorkspace = true) { it.copy(sizePreset = preset) }
     }
 
     fun setSyncNativeApiConfig(sync: Boolean) {
-        _state.update { curr ->
+        updateMainState(syncWorkspace = true) { curr ->
             curr.copy(
                 syncNativeApiConfig = sync,
                 sensitivity = if (sync) curr.nativeConfig.nativePointerGain else curr.sensitivity
@@ -228,11 +385,27 @@ object UhidBusEngine {
     }
 
     fun setTrackpadLongPressEnabled(enabled: Boolean) {
-        _state.update { it.copy(trackpadLongPressEnabled = enabled) }
+        updateMainState(syncWorkspace = true) { it.copy(trackpadLongPressEnabled = enabled) }
     }
 
     fun setTwoClickSwipeEnabled(enabled: Boolean) {
-        _state.update { it.copy(twoClickSwipeEnabled = enabled) }
+        updateMainState(syncWorkspace = true) { it.copy(twoClickSwipeEnabled = enabled) }
+    }
+
+    fun setScreenTrackpadMode(enabled: Boolean) {
+        updateMainState(syncWorkspace = true) { it.copy(screenTrackpadMode = enabled) }
+    }
+
+    fun toggleScreenTrackpadMode() {
+        updateMainState(syncWorkspace = true) { it.copy(screenTrackpadMode = !it.screenTrackpadMode) }
+    }
+
+    fun setTrackpadHidden(hidden: Boolean) {
+        updateMainState(syncWorkspace = true) { it.copy(trackpadHidden = hidden) }
+    }
+
+    fun toggleTrackpadHidden() {
+        updateMainState(syncWorkspace = true) { it.copy(trackpadHidden = !it.trackpadHidden) }
     }
 
     fun refreshBridgeStatus() {
@@ -243,7 +416,7 @@ object UhidBusEngine {
             } else {
                 DaemonBridgeMode.SIM_LOOPBACK
             }
-            _state.update {
+            val curr = updateMainState(syncWorkspace = true) {
                 it.copy(
                     bridgeMode = resolved,
                     kernelInputDeviceId = probe.inputDeviceId,
@@ -251,7 +424,6 @@ object UhidBusEngine {
                 )
             }
             if (probe.mode != null) {
-                val curr = _state.value
                 UhidDaemonClient.sendCursorSync(
                     curr.cursorNormX * curr.guiderWidthPx,
                     curr.cursorNormY * curr.guiderHeightPx
@@ -261,7 +433,7 @@ object UhidBusEngine {
     }
 
     fun setAccessibilityBridgeActive(active: Boolean) {
-        _state.update { curr ->
+        updateMainState(syncWorkspace = true) { curr ->
             val daemonMode = UhidDaemonClient.connectedDaemonMode
             val resolved = daemonMode ?: if (active) {
                 DaemonBridgeMode.A11Y_BRIDGE
@@ -281,28 +453,33 @@ object UhidBusEngine {
         val openFrame = UhidProtocol.buildSimpleLifecycleEvent(UhidEventType.UHID_OPEN)
 
         UhidDaemonClient.sendUhidFrame(createFrame)
-        _state.update { it.copy(deviceAttached = true, deviceOpen = true, busType = busType) }
+        updateMainState(syncWorkspace = true) {
+            it.copy(deviceAttached = true, deviceOpen = true, busType = busType)
+        }
 
         recordFrame(
             eventType = UhidEventType.UHID_CREATE2,
             channel = UhidPacketChannel.LIFECYCLE,
             hidReport = UhidProtocol.HID_REPORT_DESCRIPTOR,
             uhidFrame = createFrame,
-            summary = "Register '${_state.value.deviceName}' on ${busType.label} (${UhidProtocol.HID_REPORT_DESCRIPTOR.size}B RD)"
+            summary = "Register '${_state.value.deviceName}' on ${busType.label} (${UhidProtocol.HID_REPORT_DESCRIPTOR.size}B RD)",
+            immediate = true
         )
         recordFrame(
             eventType = UhidEventType.UHID_START,
             channel = UhidPacketChannel.LIFECYCLE,
             hidReport = ByteArray(0),
             uhidFrame = startFrame,
-            summary = "UHID stream started (${_state.value.bridgeMode.label})"
+            summary = "UHID stream started (${_state.value.bridgeMode.label})",
+            immediate = true
         )
         recordFrame(
             eventType = UhidEventType.UHID_OPEN,
             channel = UhidPacketChannel.LIFECYCLE,
             hidReport = ByteArray(0),
             uhidFrame = openFrame,
-            summary = "InputReader opened hidraw/input node"
+            summary = "InputReader opened hidraw/input node",
+            immediate = true
         )
     }
 
@@ -323,23 +500,26 @@ object UhidBusEngine {
             channel = UhidPacketChannel.LIFECYCLE,
             hidReport = ByteArray(0),
             uhidFrame = closeFrame,
-            summary = "Closed virtual HID consumer"
+            summary = "Closed virtual HID consumer",
+            immediate = true
         )
         recordFrame(
             eventType = UhidEventType.UHID_STOP,
             channel = UhidPacketChannel.LIFECYCLE,
             hidReport = ByteArray(0),
             uhidFrame = stopFrame,
-            summary = "Stopped UHID stream"
+            summary = "Stopped UHID stream",
+            immediate = true
         )
         recordFrame(
             eventType = UhidEventType.UHID_DESTROY,
             channel = UhidPacketChannel.LIFECYCLE,
             hidReport = ByteArray(0),
             uhidFrame = destroyFrame,
-            summary = "Destroyed virtual UHID device node"
+            summary = "Destroyed virtual UHID device node",
+            immediate = true
         )
-        _state.update {
+        updateMainState(syncCursor = true, syncKeyboard = true, syncWorkspace = true) {
             it.copy(
                 deviceAttached = false,
                 deviceOpen = false,
@@ -352,22 +532,21 @@ object UhidBusEngine {
 
     fun updateGuiderBounds(widthPx: Float, heightPx: Float) {
         if (widthPx > 10f && heightPx > 10f) {
-            _state.update { it.copy(guiderWidthPx = widthPx, guiderHeightPx = heightPx) }
-            val curr = _state.value
+            val curr = updateMainState { it.copy(guiderWidthPx = widthPx, guiderHeightPx = heightPx) }
             UhidDaemonClient.sendCursorSync(curr.cursorNormX * widthPx, curr.cursorNormY * heightPx)
         }
     }
 
     fun setSensitivity(value: Float) {
-        _state.update { it.copy(sensitivity = value.coerceIn(0.4f, 3.5f)) }
+        updateMainState(syncWorkspace = true) { it.copy(sensitivity = value.coerceIn(0.4f, 3.5f)) }
     }
 
     fun setAccelerationEnabled(enabled: Boolean) {
-        _state.update { it.copy(accelerationEnabled = enabled) }
+        updateMainState(syncWorkspace = true) { it.copy(accelerationEnabled = enabled) }
     }
 
     fun setNaturalScroll(enabled: Boolean) {
-        _state.update { it.copy(naturalScroll = enabled) }
+        updateMainState(syncWorkspace = true) { it.copy(naturalScroll = enabled) }
     }
 
     fun setBusType(busType: UhidBusType) {
@@ -380,29 +559,43 @@ object UhidBusEngine {
     }
 
     fun setOverlayRunning(running: Boolean) {
-        _state.update { it.copy(overlayRunning = running) }
+        updateMainState(syncWorkspace = true) {
+            it.copy(
+                overlayRunning = running,
+                screenTrackpadMode = if (running) it.screenTrackpadMode else false
+            )
+        }
     }
 
     fun toggleVirtualKeyboard() {
-        _state.update { it.copy(virtualKeyboardOpen = !it.virtualKeyboardOpen) }
+        updateMainState(syncKeyboard = true, syncWorkspace = true) {
+            it.copy(virtualKeyboardOpen = !it.virtualKeyboardOpen)
+        }
     }
 
     fun setVirtualKeyboardOpen(open: Boolean) {
-        _state.update { it.copy(virtualKeyboardOpen = open) }
+        updateMainState(syncKeyboard = true, syncWorkspace = true) {
+            it.copy(virtualKeyboardOpen = open)
+        }
     }
 
     fun centerCursor() {
-        _state.update { it.copy(cursorNormX = 0.5f, cursorNormY = 0.45f) }
-        val curr = _state.value
+        val curr = updateMainState(syncCursor = true, syncHud = true, forceHud = true) {
+            it.copy(cursorNormX = 0.5f, cursorNormY = 0.45f)
+        }
         UhidDaemonClient.sendCursorSync(curr.cursorNormX * curr.guiderWidthPx, curr.cursorNormY * curr.guiderHeightPx)
     }
 
     fun clearTelemetry() {
+        synchronized(telemetryLock) {
+            telemetryRing.clear()
+        }
+        _telemetryLog.value = emptyList()
         _state.update { it.copy(telemetryLog = emptyList()) }
     }
 
     fun clearTypedBuffer() {
-        _state.update { it.copy(typedBuffer = "") }
+        updateMainState(syncKeyboard = true) { it.copy(typedBuffer = "") }
     }
 
     fun dispatchTrackpadDelta(rawDxPx: Float, rawDyPx: Float, synthetic: Boolean = false) {
@@ -534,7 +727,7 @@ object UhidBusEngine {
     fun toggleModifier(modBit: Int) {
         val next = _state.value.activeModifiersMask xor modBit
         val heldKeys = synchronized(keyStateLock) { heldKeyDownTimestamps.keys.take(6) }
-        _state.update { it.copy(activeModifiersMask = next) }
+        updateMainState(syncKeyboard = true) { it.copy(activeModifiersMask = next) }
         emitKeyboardPacket(next, heldKeys, UhidPacketChannel.KEYBOARD)
     }
 
@@ -544,7 +737,7 @@ object UhidBusEngine {
         val nextMask = if (held) currMask or modBit else currMask and modBit.inv()
         val heldKeys = synchronized(keyStateLock) { heldKeyDownTimestamps.keys.take(6) }
         if (nextMask != currMask) {
-            _state.update { it.copy(activeModifiersMask = nextMask) }
+            updateMainState(syncKeyboard = true) { it.copy(activeModifiersMask = nextMask) }
             emitKeyboardPacket(nextMask, heldKeys, UhidPacketChannel.KEYBOARD)
         }
     }
@@ -596,7 +789,7 @@ object UhidBusEngine {
             }
             combinedModSnapshot = stickyMask or extraCombined
             if (!pressed && heldKeysSnapshot.isEmpty() && stickyMask == 0 && _state.value.activeModifiersMask != 0) {
-                _state.update { it.copy(activeModifiersMask = 0) }
+                updateMainState(syncKeyboard = true) { it.copy(activeModifiersMask = 0) }
             }
         }
 
@@ -608,7 +801,7 @@ object UhidBusEngine {
             heldKeysSnapshot.joinToString("+") { HidKeyCodes.usageName(it) }
         }
 
-        _state.update { curr ->
+        updateMainState(syncKeyboard = true) { curr ->
             curr.copy(
                 activeHeldKeys = heldKeysSnapshot.toSet(),
                 lastHoldDurationMs = if (!pressed && holdDurationMs > 0L) holdDurationMs else curr.lastHoldDurationMs
@@ -656,7 +849,7 @@ object UhidBusEngine {
 
         scope.launch {
             delay(45)
-            _state.update { it.copy(activeModifiersMask = 0, activeHeldKeys = emptySet()) }
+            updateMainState(syncKeyboard = true) { it.copy(activeModifiersMask = 0, activeHeldKeys = emptySet()) }
             emitKeyboardPacket(0, emptyList(), UhidPacketChannel.KEYBOARD, "REL")
         }
     }
@@ -697,7 +890,7 @@ object UhidBusEngine {
     fun startSignalGenerator() {
         if (simJob?.isActive == true) return
         ensureAttached()
-        _state.update { it.copy(signalGeneratorRunning = true) }
+        updateMainState(syncWorkspace = true) { it.copy(signalGeneratorRunning = true) }
         simJob = scope.launch {
             var tick = 0
             while (isActive) {
@@ -721,7 +914,7 @@ object UhidBusEngine {
     fun stopSignalGenerator() {
         simJob?.cancel()
         simJob = null
-        _state.update { it.copy(signalGeneratorRunning = false) }
+        updateMainState(syncWorkspace = true) { it.copy(signalGeneratorRunning = false) }
     }
 
     fun emitBurstSweep() {
@@ -780,30 +973,43 @@ object UhidBusEngine {
         UhidDaemonClient.sendUhidFrame(uhidEvent)
 
         val decoded = UhidProtocol.decodeMouseInput2Event(uhidEvent) ?: return
-        val w = _state.value.guiderWidthPx.coerceAtLeast(360f)
-        val h = _state.value.guiderHeightPx.coerceAtLeast(640f)
+        val prevState = _state.value
+        val w = prevState.guiderWidthPx.coerceAtLeast(360f)
+        val h = prevState.guiderHeightPx.coerceAtLeast(640f)
+        val isDiscreteMouseChange = clickPulseLabel.isNotEmpty() ||
+            decoded.buttonsMask != prevState.activeButtonsMask ||
+            decoded.wheel != 0 ||
+            decoded.pan != 0
 
-        _state.update { curr ->
-            val nextX = (curr.cursorNormX + decoded.dx / w).coerceIn(0.02f, 0.98f)
-            val nextY = (curr.cursorNormY + decoded.dy / h).coerceIn(0.02f, 0.98f)
-            val nextPulseId = if (clickPulseLabel.isNotEmpty()) clickIdGen.getAndIncrement() else curr.lastClickPulseId
-            val nextPulseLabel = if (clickPulseLabel.isNotEmpty()) clickPulseLabel else curr.lastClickLabel
-            curr.copy(
+        val now = System.currentTimeMillis()
+        val shouldFormatHudHex = isDiscreteMouseChange || (now - lastHudEmitMs >= 45L)
+        val reportHex = if (shouldFormatHudHex) UhidProtocol.toHex(report) else prevState.lastReportHex
+
+        val curr = updateMainState(
+            syncCursor = true,
+            syncHud = true,
+            forceHud = isDiscreteMouseChange,
+            syncWorkspace = decoded.buttonsMask != prevState.activeButtonsMask
+        ) { state ->
+            val nextX = (state.cursorNormX + decoded.dx / w).coerceIn(0.02f, 0.98f)
+            val nextY = (state.cursorNormY + decoded.dy / h).coerceIn(0.02f, 0.98f)
+            val nextPulseId = if (clickPulseLabel.isNotEmpty()) clickIdGen.getAndIncrement() else state.lastClickPulseId
+            val nextPulseLabel = if (clickPulseLabel.isNotEmpty()) clickPulseLabel else state.lastClickLabel
+            state.copy(
                 cursorNormX = nextX,
                 cursorNormY = nextY,
                 activeButtonsMask = decoded.buttonsMask,
                 lastMouseDx = decoded.dx,
                 lastMouseDy = decoded.dy,
                 lastWheel = decoded.wheel,
-                lastReportHex = UhidProtocol.toHex(report),
-                scrollAccumulator = curr.scrollAccumulator + decoded.wheel,
+                lastReportHex = reportHex,
+                scrollAccumulator = state.scrollAccumulator + decoded.wheel,
                 lastClickPulseId = nextPulseId,
                 lastClickLabel = nextPulseLabel
             )
         }
 
-        if (UhidDaemonClient.connectedDaemonMode == null && _state.value.overlayRunning) {
-            val curr = _state.value
+        if (UhidDaemonClient.connectedDaemonMode == null && curr.overlayRunning) {
             val a11y = RishPadAccessibilityService.current()
             if (a11y != null) {
                 if ((decoded.buttonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0 && (decoded.dx != 0 || decoded.dy != 0)) {
@@ -815,19 +1021,29 @@ object UhidBusEngine {
             }
         }
 
-        val btnDesc = buildString {
-            if (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_LEFT != 0) append("L ")
-            if (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_MIDDLE != 0) append("M ")
-            if (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_RIGHT != 0) append("R ")
-        }.trim().ifEmpty { "0" }
+        if (isDiscreteMouseChange || now - lastTelemetryEmitMs >= 60L) {
+            val btnDesc = buildString {
+                if (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_LEFT != 0) append("L ")
+                if (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_MIDDLE != 0) append("M ")
+                if (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_RIGHT != 0) append("R ")
+            }.trim().ifEmpty { "0" }
 
-        recordFrame(
-            eventType = UhidEventType.UHID_INPUT2,
-            channel = channel,
-            hidReport = report,
-            uhidFrame = uhidEvent,
-            summary = "MOUSE [btn=$btnDesc dX=${decoded.dx} dY=${decoded.dy} whl=${decoded.wheel}]"
-        )
+            recordFrame(
+                eventType = UhidEventType.UHID_INPUT2,
+                channel = channel,
+                hidReport = report,
+                uhidFrame = uhidEvent,
+                summary = "MOUSE [btn=$btnDesc dX=${decoded.dx} dY=${decoded.dy} whl=${decoded.wheel}]",
+                immediate = isDiscreteMouseChange
+            )
+        } else {
+            _state.update {
+                it.copy(
+                    packetsSent = it.packetsSent + 1,
+                    bytesTransmitted = it.bytesTransmitted + uhidEvent.size
+                )
+            }
+        }
     }
 
     private fun emitKeyboardPacket(
@@ -846,7 +1062,7 @@ object UhidBusEngine {
         val modText = HidKeyCodes.modifierLabel(decoded.modifierMask)
         val badge = labelOverride ?: if (modText == "NONE") keyNames else "$modText+$keyNames"
 
-        _state.update {
+        updateMainState(syncHud = true, forceHud = true, syncKeyboard = true) {
             it.copy(
                 lastReportHex = UhidProtocol.toHex(report),
                 lastKeyLabel = badge
@@ -858,12 +1074,13 @@ object UhidBusEngine {
             channel = channel,
             hidReport = report,
             uhidFrame = uhidEvent,
-            summary = "KBD [mod=$modText keys=$keyNames]"
+            summary = "KBD [mod=$modText keys=$keyNames]",
+            immediate = true
         )
     }
 
     private fun applyKeyToTypedBuffer(usageCode: Int, modifierMask: Int, explicitChar: Char? = null) {
-        _state.update { curr ->
+        updateMainState(syncKeyboard = true) { curr ->
             val mappedChar = explicitChar ?: HidKeyCodes.displayCharFor(usageCode, modifierMask)
             val updated = when {
                 usageCode == HidKeyCodes.KEY_BACKSPACE -> curr.typedBuffer.dropLast(1)
@@ -877,27 +1094,55 @@ object UhidBusEngine {
         }
     }
 
+    private fun formatTimestampFast(nowMs: Long): String {
+        val offset = TimeZone.getDefault().getOffset(nowMs)
+        val localMs = (nowMs + offset).mod(86_400_000L)
+        val totalSec = (localMs / 1000L).toInt()
+        val ms = (localMs % 1000L).toInt()
+        val h = totalSec / 3600
+        val m = (totalSec % 3600) / 60
+        val s = totalSec % 60
+        return buildString(12) {
+            if (h < 10) append('0'); append(h).append(':')
+            if (m < 10) append('0'); append(m).append(':')
+            if (s < 10) append('0'); append(s).append('.')
+            if (ms < 100) append('0'); if (ms < 10) append('0'); append(ms)
+        }
+    }
+
     private fun recordFrame(
         eventType: UhidEventType,
         channel: UhidPacketChannel,
         hidReport: ByteArray,
         uhidFrame: ByteArray,
-        summary: String
+        summary: String,
+        immediate: Boolean = false
     ) {
-        val record = UhidPacketRecord(
-            id = packetIdGen.getAndIncrement(),
-            timestamp = timeFormat.format(Date()),
-            eventType = eventType,
-            channel = channel,
-            reportHex = if (hidReport.isEmpty()) "--" else UhidProtocol.toHex(hidReport, 16),
-            uhidFrameHex = UhidProtocol.toHex(uhidFrame, 20),
-            decodedSummary = summary
-        )
+        val now = System.currentTimeMillis()
+        if (immediate || now - lastTelemetryEmitMs >= 60L) {
+            lastTelemetryEmitMs = now
+            val record = UhidPacketRecord(
+                id = packetIdGen.getAndIncrement(),
+                timestamp = formatTimestampFast(now),
+                eventType = eventType,
+                channel = channel,
+                reportHex = if (hidReport.isEmpty()) "--" else UhidProtocol.toHex(hidReport, 16),
+                uhidFrameHex = UhidProtocol.toHex(uhidFrame, 20),
+                decodedSummary = summary
+            )
+            val snapshot = synchronized(telemetryLock) {
+                telemetryRing.addFirst(record)
+                while (telemetryRing.size > 80) {
+                    telemetryRing.removeLast()
+                }
+                telemetryRing.toList()
+            }
+            _telemetryLog.value = snapshot
+        }
         _state.update { curr ->
             curr.copy(
                 packetsSent = curr.packetsSent + 1,
-                bytesTransmitted = curr.bytesTransmitted + uhidFrame.size,
-                telemetryLog = (listOf(record) + curr.telemetryLog).take(80)
+                bytesTransmitted = curr.bytesTransmitted + uhidFrame.size
             )
         }
     }

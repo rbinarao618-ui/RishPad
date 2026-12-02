@@ -48,12 +48,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.uhid.HidKeyCodes
 import com.example.uhid.InputSizePreset
+import com.example.uhid.TrackpadHudState
 import com.example.uhid.UhidBusEngine
-import com.example.uhid.UhidBusState
 import com.example.uhid.UhidBusType
 import com.example.uhid.UhidPacketChannel
 import com.example.uhid.UhidPacketRecord
 import com.example.uhid.UhidProtocol
+import com.example.uhid.WorkspaceUiState
 import com.example.ui.theme.AmberPulse
 import com.example.ui.theme.CoralError
 import com.example.ui.theme.CyanElectric
@@ -70,7 +71,9 @@ import com.example.ui.theme.TextSecondary
 
 @Composable
 fun UhidTelemetryScreen(
-    uhidState: UhidBusState,
+    workspaceState: WorkspaceUiState,
+    hudState: TrackpadHudState,
+    telemetryLog: List<UhidPacketRecord>,
     onSensitivityChange: (Float) -> Unit,
     onAccelerationChange: (Boolean) -> Unit,
     onNaturalScrollChange: (Boolean) -> Unit,
@@ -118,7 +121,7 @@ fun UhidTelemetryScreen(
                                     color = TextPrimary
                                 )
                                 Text(
-                                    text = "${uhidState.deviceName} · VID:0x18D1 PID:0x4EE7",
+                                    text = "${workspaceState.deviceName} · VID:0x18D1 PID:0x4EE7",
                                     fontFamily = JetBrainsMonoFamily,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = TextSecondary
@@ -126,7 +129,7 @@ fun UhidTelemetryScreen(
                             }
                             FilledTonalButton(
                                 onClick = {
-                                    if (uhidState.deviceAttached) {
+                                    if (workspaceState.deviceAttached) {
                                         UhidBusEngine.detachVirtualDevice()
                                     } else {
                                         UhidBusEngine.attachVirtualDevice()
@@ -136,8 +139,8 @@ fun UhidTelemetryScreen(
                                     .height(40.dp)
                                     .testTag("uhid_attach_toggle"),
                                 colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = if (uhidState.deviceAttached) EmeraldSignal.copy(alpha = 0.2f) else CoralError.copy(alpha = 0.2f),
-                                    contentColor = if (uhidState.deviceAttached) EmeraldSignal else CoralError
+                                    containerColor = if (workspaceState.deviceAttached) EmeraldSignal.copy(alpha = 0.2f) else CoralError.copy(alpha = 0.2f),
+                                    contentColor = if (workspaceState.deviceAttached) EmeraldSignal else CoralError
                                 )
                             ) {
                                 Icon(
@@ -147,7 +150,7 @@ fun UhidTelemetryScreen(
                                 )
                                 Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = if (uhidState.deviceAttached) "Attached" else "Detached",
+                                    text = if (workspaceState.deviceAttached) "Attached" else "Detached",
                                     style = MaterialTheme.typography.labelMedium
                                 )
                             }
@@ -159,7 +162,7 @@ fun UhidTelemetryScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             UhidBusType.entries.forEach { bus ->
-                                val selected = bus == uhidState.busType
+                                val selected = bus == workspaceState.busType
                                 Surface(
                                     modifier = Modifier
                                         .weight(1f)
@@ -239,7 +242,7 @@ fun UhidTelemetryScreen(
                                 color = TextPrimary
                             )
                             Text(
-                                text = "%.2fx".format(uhidState.sensitivity),
+                                text = "%.2fx".format(workspaceState.sensitivity),
                                 fontFamily = JetBrainsMonoFamily,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = CyanElectric
@@ -247,7 +250,7 @@ fun UhidTelemetryScreen(
                         }
 
                         Slider(
-                            value = uhidState.sensitivity,
+                            value = workspaceState.sensitivity,
                             onValueChange = onSensitivityChange,
                             valueRange = 0.4f..3.5f,
                             colors = SliderDefaults.colors(
@@ -269,7 +272,7 @@ fun UhidTelemetryScreen(
                                 color = TextSecondary
                             )
                             Switch(
-                                checked = uhidState.accelerationEnabled,
+                                checked = workspaceState.accelerationEnabled,
                                 onCheckedChange = onAccelerationChange,
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = ObsidianBg,
@@ -289,7 +292,7 @@ fun UhidTelemetryScreen(
                                 color = TextSecondary
                             )
                             Switch(
-                                checked = uhidState.naturalScroll,
+                                checked = workspaceState.naturalScroll,
                                 onCheckedChange = onNaturalScrollChange,
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = ObsidianBg,
@@ -310,7 +313,7 @@ fun UhidTelemetryScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             Switch(
-                                checked = uhidState.preferNativeDefaultCursor,
+                                checked = workspaceState.preferNativeDefaultCursor,
                                 onCheckedChange = { UhidBusEngine.setPreferNativeDefaultCursor(it) },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = ObsidianBg,
@@ -337,7 +340,7 @@ fun UhidTelemetryScreen(
                                 )
                             }
                             Switch(
-                                checked = uhidState.trackpadLongPressEnabled,
+                                checked = workspaceState.trackpadLongPressEnabled,
                                 onCheckedChange = onTrackpadLongPressChange,
                                 modifier = Modifier.testTag("trackpad_longpress_switch"),
                                 colors = SwitchDefaults.colors(
@@ -365,7 +368,7 @@ fun UhidTelemetryScreen(
                                 )
                             }
                             Switch(
-                                checked = uhidState.twoClickSwipeEnabled,
+                                checked = workspaceState.twoClickSwipeEnabled,
                                 onCheckedChange = onTwoClickSwipeChange,
                                 modifier = Modifier.testTag("two_click_swipe_switch"),
                                 colors = SwitchDefaults.colors(
@@ -389,7 +392,7 @@ fun UhidTelemetryScreen(
                                 color = CyanElectric
                             )
                             Text(
-                                text = "${uhidState.sizePreset.uiScale}x UI · ${uhidState.sizePreset.dpiGainMultiplier}x DPI",
+                                text = "${workspaceState.sizePreset.uiScale}x UI · ${workspaceState.sizePreset.dpiGainMultiplier}x DPI",
                                 fontFamily = JetBrainsMonoFamily,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextMuted
@@ -401,7 +404,7 @@ fun UhidTelemetryScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             InputSizePreset.entries.forEach { preset ->
-                                val selected = preset == uhidState.sizePreset
+                                val selected = preset == workspaceState.sizePreset
                                 Surface(
                                     modifier = Modifier
                                         .weight(1f)
@@ -443,7 +446,7 @@ fun UhidTelemetryScreen(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = TextSecondary
                                 )
-                                val nc = uhidState.nativeConfig
+                                val nc = workspaceState.nativeConfig
                                 Text(
                                     text = "${nc.densityDpi}dpi (${nc.smallestWidthDp}sw) · slop ${nc.touchSlopPx.toInt()}px · hold ${nc.longPressTimeoutMs}ms · 2x ${nc.doubleTapTimeoutMs}ms · ptr ${nc.systemPointerSpeed}",
                                     fontFamily = JetBrainsMonoFamily,
@@ -452,7 +455,7 @@ fun UhidTelemetryScreen(
                                 )
                             }
                             Switch(
-                                checked = uhidState.syncNativeApiConfig,
+                                checked = workspaceState.syncNativeApiConfig,
                                 onCheckedChange = onSyncNativeApiChange,
                                 modifier = Modifier.testTag("sync_native_api_switch"),
                                 colors = SwitchDefaults.colors(
@@ -569,7 +572,7 @@ fun UhidTelemetryScreen(
                             color = TextPrimary
                         )
                         Text(
-                            text = "${uhidState.packetsSent} frames · ${uhidState.bytesTransmitted} bytes transmitted",
+                            text = "${hudState.packetsSent} frames · ${hudState.bytesTransmitted} bytes transmitted",
                             fontFamily = JetBrainsMonoFamily,
                             style = MaterialTheme.typography.labelSmall,
                             color = TextMuted
@@ -588,7 +591,7 @@ fun UhidTelemetryScreen(
                 }
             }
 
-            if (uhidState.telemetryLog.isEmpty()) {
+            if (telemetryLog.isEmpty()) {
                 item {
                     Surface(
                         modifier = Modifier
@@ -606,7 +609,7 @@ fun UhidTelemetryScreen(
                     }
                 }
             } else {
-                items(uhidState.telemetryLog, key = { it.id }) { packet ->
+                items(telemetryLog, key = { it.id }) { packet ->
                     UhidPacketRow(packet)
                 }
             }

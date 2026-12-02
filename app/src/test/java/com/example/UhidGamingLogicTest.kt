@@ -73,4 +73,59 @@ class UhidGamingLogicTest {
         assertTrue(defaultNative.longPressTimeoutMs >= 250L)
         assertTrue(defaultNative.doubleTapTimeoutMs >= 180L)
     }
+
+    @Test
+    fun `screen trackpad mode toggles cleanly and resets when overlay stops`() {
+        UhidBusEngine.setOverlayRunning(true)
+        UhidBusEngine.setScreenTrackpadMode(false)
+        assertFalse(UhidBusEngine.workspaceState.value.screenTrackpadMode)
+
+        UhidBusEngine.toggleScreenTrackpadMode()
+        assertTrue(UhidBusEngine.workspaceState.value.screenTrackpadMode)
+        assertTrue(UhidBusEngine.state.value.screenTrackpadMode)
+
+        UhidBusEngine.setOverlayRunning(false)
+        assertFalse(UhidBusEngine.workspaceState.value.screenTrackpadMode)
+    }
+
+    @Test
+    fun `keyboard visibility and trackpad hiding remain completely independent`() {
+        UhidBusEngine.setTrackpadHidden(false)
+        UhidBusEngine.setVirtualKeyboardOpen(true)
+        assertTrue(UhidBusEngine.keyboardState.value.virtualKeyboardOpen)
+        assertTrue(UhidBusEngine.workspaceState.value.virtualKeyboardOpen)
+        assertFalse(UhidBusEngine.workspaceState.value.trackpadHidden)
+
+        // Hiding the trackpad must keep the keyboard open
+        UhidBusEngine.setTrackpadHidden(true)
+        assertTrue(UhidBusEngine.workspaceState.value.trackpadHidden)
+        assertTrue(UhidBusEngine.keyboardState.value.virtualKeyboardOpen)
+        assertTrue(UhidBusEngine.workspaceState.value.virtualKeyboardOpen)
+
+        // Closing the keyboard must leave the trackpad hidden
+        UhidBusEngine.setVirtualKeyboardOpen(false)
+        assertFalse(UhidBusEngine.keyboardState.value.virtualKeyboardOpen)
+        assertTrue(UhidBusEngine.workspaceState.value.trackpadHidden)
+
+        // Opening keyboard while trackpad stays hidden must keep trackpadHidden true
+        UhidBusEngine.toggleVirtualKeyboard()
+        assertTrue(UhidBusEngine.keyboardState.value.virtualKeyboardOpen)
+        assertTrue(UhidBusEngine.workspaceState.value.trackpadHidden)
+
+        // Clean up state
+        UhidBusEngine.setVirtualKeyboardOpen(false)
+        UhidBusEngine.setTrackpadHidden(false)
+    }
+
+    @Test
+    fun `split cursor hud and telemetry flows sync on pointer movement`() {
+        UhidBusEngine.centerCursor()
+        val beforeX = UhidBusEngine.cursorState.value.cursorNormX
+        val beforePkts = UhidBusEngine.hudState.value.packetsSent
+
+        UhidBusEngine.dispatchTrackpadDelta(45f, 15f)
+        assertTrue(UhidBusEngine.cursorState.value.cursorNormX != beforeX)
+        assertTrue(UhidBusEngine.state.value.packetsSent > beforePkts)
+        assertTrue(UhidBusEngine.telemetryLog.value.isNotEmpty())
+    }
 }
