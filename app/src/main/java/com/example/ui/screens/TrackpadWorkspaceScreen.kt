@@ -316,8 +316,8 @@ private fun FullScreenInAppTrackpadStage(
 
             // Virtual cursor rendered via graphicsLayer (zero layout pass lag)
             GuiderCursorOverlay(
-                stageWidthPx = stageWidthPx - 24f,
-                stageHeightPx = stageHeightPx - 24f,
+                stageWidthPx = stageWidthPx,
+                stageHeightPx = stageHeightPx,
                 showCoordPill = true
             )
 
@@ -910,8 +910,8 @@ private fun GuiderStageSection(
                 )
 
                 GuiderCursorOverlay(
-                    stageWidthPx = stageWidthPx - 24f,
-                    stageHeightPx = stageHeightPx - 24f,
+                    stageWidthPx = stageWidthPx,
+                    stageHeightPx = stageHeightPx,
                     showCoordPill = true
                 )
             }

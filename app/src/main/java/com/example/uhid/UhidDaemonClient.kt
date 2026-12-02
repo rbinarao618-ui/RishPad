@@ -65,6 +65,15 @@ object UhidDaemonClient {
         }
     }
 
+    fun sendDisplayBounds(widthPx: Float, heightPx: Float) {
+        if (connectedDaemonMode == null) return
+        val w = widthPx.toInt().coerceAtLeast(100)
+        val h = heightPx.toInt().coerceAtLeast(100)
+        scope.launch {
+            sendLine("BOUNDS:$w,$h")
+        }
+    }
+
     fun sendCursorSync(xPx: Float, yPx: Float) {
         if (connectedDaemonMode == null) return
         scope.launch {

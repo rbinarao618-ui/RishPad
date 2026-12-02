@@ -3,6 +3,7 @@ package com.example
 import com.example.uhid.HidKeyCodes
 import com.example.uhid.InputSizePreset
 import com.example.uhid.NativeApiConfig
+import com.example.uhid.ScreenPadPassthroughController
 import com.example.uhid.UhidBusEngine
 import com.example.uhid.UhidProtocol
 import org.junit.Assert.assertEquals
@@ -127,5 +128,78 @@ class UhidGamingLogicTest {
         assertTrue(UhidBusEngine.cursorState.value.cursorNormX != beforeX)
         assertTrue(UhidBusEngine.state.value.packetsSent > beforePkts)
         assertTrue(UhidBusEngine.telemetryLog.value.isNotEmpty())
+    }
+
+    @Test
+    fun `cursor coordinates clamp cleanly to full 0 to 1 SurfaceFlinger bounds in portrait and landscape`() {
+        UhidBusEngine.updateGuiderBounds(1080f, 2400f)
+        UhidBusEngine.centerCursor()
+
+        // Drive cursor to top-left corner (0f, 0f)
+        repeat(30) {
+            UhidBusEngine.emitDirectUhidDelta(-127, -127)
+        }
+        assertEquals(0f, UhidBusEngine.cursorState.value.cursorNormX, 0.0001f)
+        assertEquals(0f, UhidBusEngine.cursorState.value.cursorNormY, 0.0001f)
+
+        // Drive cursor to bottom-right corner (1f, 1f)
+        repeat(40) {
+            UhidBusEngine.emitDirectUhidDelta(127, 127)
+        }
+        assertEquals(1f, UhidBusEngine.cursorState.value.cursorNormX, 0.0001f)
+        assertEquals(1f, UhidBusEngine.cursorState.value.cursorNormY, 0.0001f)
+
+        // Landscape/in-app height below 640px must not be distorted
+        UhidBusEngine.updateGuiderBounds(2400f, 420f)
+        assertEquals(2400f, UhidBusEngine.state.value.guiderWidthPx, 0.001f)
+        assertEquals(420f, UhidBusEngine.state.value.guiderHeightPx, 0.001f)
+
+        UhidBusEngine.updateGuiderBounds(1080f, 2400f)
+        UhidBusEngine.centerCursor()
+    }
+
+    @Test
+    fun `screen pad passthrough controller toggles around taps and 2-click swipe without self-clicks`() {
+        val transitions = mutableListOf<Boolean>()
+        val controller = object : ScreenPadPassthroughController {
+            override fun setScreenPadPassthrough(passthrough: Boolean) {
+                synchronized(transitions) {
+                    transitions.add(passthrough)
+                }
+            }
+        }
+
+        UhidBusEngine.registerScreenPadController(controller)
+        UhidBusEngine.setOverlayRunning(true)
+        UhidBusEngine.setScreenTrackpadMode(true)
+
+        // 1. Tap while Screen Pad is active must enable passthrough, suppress recursive taps, then restore false
+        UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_LEFT)
+        assertTrue(UhidBusEngine.isSelfTapSuppressed())
+        Thread.sleep(160)
+        synchronized(transitions) {
+            assertTrue("Expected passthrough=true on tap", true in transitions)
+            assertFalse("Expected passthrough restored to false after tap", transitions.last())
+            transitions.clear()
+        }
+
+        // 2. 2-click swipe while Screen Pad touch is active defers passthrough until release
+        UhidBusEngine.setScreenPadTouchActive(true)
+        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, true)
+        assertTrue((UhidBusEngine.state.value.activeButtonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0)
+        synchronized(transitions) {
+            assertTrue("Deferred drag must keep Screen Pad touchable while sliding", transitions.isEmpty())
+        }
+        UhidBusEngine.dispatchTrackpadDelta(60f, 0f)
+        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, false)
+        UhidBusEngine.setScreenPadTouchActive(false)
+        Thread.sleep(160)
+        synchronized(transitions) {
+            assertTrue("Expected passthrough=true for swipe replay", true in transitions)
+        }
+
+        UhidBusEngine.registerScreenPadController(null)
+        UhidBusEngine.setScreenTrackpadMode(false)
+        UhidBusEngine.setOverlayRunning(false)
     }
 }

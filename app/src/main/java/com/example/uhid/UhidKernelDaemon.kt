@@ -68,6 +68,8 @@ object UhidKernelDaemon {
 
     private var cursorX = 540f
     private var cursorY = 960f
+    private var displayWidth = 1080f
+    private var displayHeight = 1920f
     private var prevButtons = 0
     private var downTime = 0L
     private val injectedHeldKeys = mutableMapOf<Int, Long>()
@@ -368,12 +370,27 @@ object UhidKernelDaemon {
                 val line = reader.readLine() ?: break
                 when {
                     line == "PING" -> writer.println(statusLine())
+                    line.startsWith("BOUNDS:") -> {
+                        val parts = line.removePrefix("BOUNDS:").split(",")
+                        if (parts.size == 2) {
+                            synchronized(inputLock) {
+                                val w = parts[0].toFloatOrNull()
+                                val h = parts[1].toFloatOrNull()
+                                if (w != null && w >= 100f) displayWidth = w
+                                if (h != null && h >= 100f) displayHeight = h
+                                cursorX = cursorX.coerceIn(0f, (displayWidth - 1f).coerceAtLeast(1f))
+                                cursorY = cursorY.coerceIn(0f, (displayHeight - 1f).coerceAtLeast(1f))
+                            }
+                        }
+                    }
                     line.startsWith("CURSOR:") -> {
                         val parts = line.removePrefix("CURSOR:").split(",")
                         if (parts.size == 2) {
                             synchronized(inputLock) {
-                                cursorX = parts[0].toFloatOrNull() ?: cursorX
-                                cursorY = parts[1].toFloatOrNull() ?: cursorY
+                                cursorX = (parts[0].toFloatOrNull() ?: cursorX)
+                                    .coerceIn(0f, (displayWidth - 1f).coerceAtLeast(1f))
+                                cursorY = (parts[1].toFloatOrNull() ?: cursorY)
+                                    .coerceIn(0f, (displayHeight - 1f).coerceAtLeast(1f))
                             }
                         }
                     }
@@ -432,8 +449,8 @@ object UhidKernelDaemon {
 
     private fun injectMouseReport(report: DecodedMouseReport) {
         val now = SystemClock.uptimeMillis()
-        cursorX = (cursorX + report.dx).coerceAtLeast(0f)
-        cursorY = (cursorY + report.dy).coerceAtLeast(0f)
+        cursorX = (cursorX + report.dx).coerceIn(0f, (displayWidth - 1f).coerceAtLeast(1f))
+        cursorY = (cursorY + report.dy).coerceIn(0f, (displayHeight - 1f).coerceAtLeast(1f))
 
         val buttonState = toAndroidButtonState(report.buttonsMask)
         val pressedDiff = report.buttonsMask and prevButtons.inv()
@@ -455,6 +472,9 @@ object UhidKernelDaemon {
         }
 
         if (report.wheel != 0 || report.pan != 0) {
+            if (buttonState == 0) {
+                sendMouseMotion(now, now, MotionEvent.ACTION_HOVER_MOVE, 0, 0, 0f, 0f)
+            }
             sendMouseMotion(
                 now,
                 now,

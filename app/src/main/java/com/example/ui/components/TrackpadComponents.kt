@@ -74,6 +74,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.testTag
@@ -120,6 +121,7 @@ fun VirtualTrackpadSurface(
     heightDp: Dp? = null,
     fillMaxHeightMode: Boolean = false,
     transparentScreenMode: Boolean = false,
+    isScreenPadOverlay: Boolean = false,
     sizePreset: InputSizePreset = InputSizePreset.NORMAL_NATIVE,
     nativeConfig: NativeApiConfig = NativeApiConfig(),
     longPressToHoldEnabled: Boolean = true,
@@ -135,8 +137,8 @@ fun VirtualTrackpadSurface(
     var lastTapTimeMs by remember { mutableStateOf(0L) }
     val resolvedHeight = heightDp ?: (if (compact) sizePreset.floatingTrackpadHeightDp.dp else sizePreset.inAppTrackpadHeightDp.dp)
     val touchSlop = nativeConfig.touchSlopPx.coerceAtLeast(10f)
-    val doubleTapMs = nativeConfig.doubleTapTimeoutMs.coerceIn(180L, 450L)
-    val tapMaxMs = nativeConfig.tapTimeoutMs.coerceAtLeast(180L)
+    val doubleTapMs = nativeConfig.doubleTapTimeoutMs.coerceIn(320L, 480L)
+    val tapMaxMs = nativeConfig.tapTimeoutMs.coerceAtLeast(240L)
     val longPressMs = nativeConfig.longPressTimeoutMs.coerceIn(250L, 1200L)
     val cornerRadius = if (fillMaxHeightMode) 0.dp else 16.dp
     val surfaceShape = RoundedCornerShape(cornerRadius)
@@ -176,12 +178,22 @@ fun VirtualTrackpadSurface(
             )
             .testTag(testTagName)
             .semantics { contentDescription = cdText }
-            .pointerInput(longPressToHoldEnabled, twoClickSwipeEnabled, touchSlop, doubleTapMs, tapMaxMs, longPressMs) {
+            .pointerInput(isScreenPadOverlay, longPressToHoldEnabled, twoClickSwipeEnabled, touchSlop, doubleTapMs, tapMaxMs, longPressMs) {
                 coroutineScope {
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        // Ignore hardware/injected mouse pointer events so injected LMB clicks never loop into self-taps
+                        if (firstDown.type == PointerType.Mouse) {
+                            return@awaitEachGesture
+                        }
+
+                        if (isScreenPadOverlay) {
+                            UhidBusEngine.setScreenPadTouchActive(true)
+                        }
+
                         val downTime = System.currentTimeMillis()
-                        val isDoubleTapDrag = twoClickSwipeEnabled && (downTime - lastTapTimeMs) < doubleTapMs
+                        val tapDeltaMs = downTime - lastTapTimeMs
+                        val isDoubleTapDrag = twoClickSwipeEnabled && tapDeltaMs in 60L..doubleTapMs
                         var engagedDragHold = false
                         if (isDoubleTapDrag) {
                             UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, true)
@@ -192,6 +204,7 @@ fun VirtualTrackpadSurface(
 
                         var totalTravel = 0f
                         var maxPointers = 1
+                        var prevPointerCount = 1
                         var lastCentroid = firstDown.position
                         var lastTrailAnchor = firstDown.position
                         activePointerPos = firstDown.position
@@ -215,7 +228,7 @@ fun VirtualTrackpadSurface(
                         try {
                             while (true) {
                                 val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
+                                val pressed = event.changes.filter { it.pressed && it.type != PointerType.Mouse }
                                 if (pressed.isEmpty()) break
 
                                 maxPointers = maxOf(maxPointers, pressed.size)
@@ -226,6 +239,14 @@ fun VirtualTrackpadSurface(
                                     pressed[0].position
                                 } else {
                                     pressed.fold(Offset.Zero) { acc, c -> acc + c.position } / pressed.size.toFloat()
+                                }
+                                // Re-anchor centroid when finger count transitions (1 -> 2 or 2 -> 1) so 2-finger scroll never jumps
+                                if (pressed.size != prevPointerCount) {
+                                    lastCentroid = centroid
+                                    prevPointerCount = pressed.size
+                                    activePointerPos = centroid
+                                    event.changes.forEach { it.consume() }
+                                    continue
                                 }
                                 val delta = centroid - lastCentroid
 
@@ -256,13 +277,24 @@ fun VirtualTrackpadSurface(
                             if (engagedDragHold) {
                                 UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, false)
                                 lastTapTimeMs = 0L
-                            } else if (totalTravel < touchSlop && elapsed < tapMaxMs) {
+                                if (isScreenPadOverlay) {
+                                    UhidBusEngine.onScreenPadGestureEnded()
+                                }
+                            } else if (totalTravel < touchSlop && elapsed < tapMaxMs && !UhidBusEngine.isSelfTapSuppressed()) {
+                                if (isScreenPadOverlay) {
+                                    UhidBusEngine.onScreenPadGestureEnded()
+                                }
                                 if (maxPointers >= 2) {
                                     UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_RIGHT)
                                 } else {
                                     UhidBusEngine.tapMouseButton(UhidProtocol.MOUSE_BTN_LEFT)
                                     lastTapTimeMs = System.currentTimeMillis()
                                 }
+                            } else if (isScreenPadOverlay) {
+                                UhidBusEngine.onScreenPadGestureEnded()
+                            }
+                            if (isScreenPadOverlay) {
+                                UhidBusEngine.setScreenPadTouchActive(false)
                             }
                             holdBadgeActive = false
                             activePointerPos = null
@@ -1825,16 +1857,19 @@ private fun HidHoldDeckIconKey(
 fun GuiderCursorOverlay(
     stageWidthPx: Float,
     stageHeightPx: Float,
+    originOffsetX: Float = 0f,
+    originOffsetY: Float = 0f,
+    arrowTipOffsetPx: Float = 2f,
     showCoordPill: Boolean = true,
     nativeDefaultStyle: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val cursor by UhidBusEngine.cursorState.collectAsStateWithLifecycle()
-    val w = stageWidthPx.coerceAtLeast(1f)
-    val h = stageHeightPx.coerceAtLeast(1f)
+    val maxW = (stageWidthPx - 1f).coerceAtLeast(1f)
+    val maxH = (stageHeightPx - 1f).coerceAtLeast(1f)
     VirtualMouseCursor(
-        xPxProvider = { cursor.cursorNormX * w },
-        yPxProvider = { cursor.cursorNormY * h },
+        xPxProvider = { (cursor.cursorNormX * maxW) - originOffsetX - arrowTipOffsetPx },
+        yPxProvider = { (cursor.cursorNormY * maxH) - originOffsetY - arrowTipOffsetPx },
         activeButtonsMask = cursor.activeButtonsMask,
         clickPulseId = cursor.lastClickPulseId,
         clickLabel = cursor.lastClickLabel,

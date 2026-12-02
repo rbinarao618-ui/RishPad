@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -15,6 +16,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.example.uhid.HidKeyCodes
 import com.example.uhid.UhidBusEngine
 import java.lang.ref.WeakReference
+import kotlin.math.abs
 
 /**
  * On-Device Mouse & Keyboard Accessibility Bridge (Zero Wireless Debugging, Zero ADB, Zero Root).
@@ -26,28 +28,41 @@ class RishPadAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Continuous drag stroke state (API 26+)
+    @Volatile
+    private var maxDisplayWidthPx = 1080f
+
+    @Volatile
+    private var maxDisplayHeightPx = 1920f
+
+    // Synchronized continuous drag stroke state (API 26+) so fast moves never cancel an in-flight stroke
+    private val dragLock = Any()
+    private var isDragSessionActive = false
+    private var dragStrokeInFlight = false
     private var activeDragStroke: GestureDescription.StrokeDescription? = null
-    private var lastDragX = 0f
-    private var lastDragY = 0f
+    private var lastSentDragX = 0f
+    private var lastSentDragY = 0f
+    private var pendingDragX = 0f
+    private var pendingDragY = 0f
+    private var pendingEndDrag = false
 
     // Scroll coalescing buffer to avoid dropping rapid 2-finger trackpad scroll ticks
-    private var pendingScrollX = 0f
-    private var pendingScrollY = 0f
+    private var pendingScrollX = 540f
+    private var pendingScrollY = 960f
     private var pendingWheel = 0
     private var pendingPan = 0
     private var scrollRunnableScheduled = false
+    private var scrollGestureInFlight = false
 
     private val flushScrollRunnable = Runnable {
         scrollRunnableScheduled = false
         val w = pendingWheel
         val p = pendingPan
-        val x = pendingScrollX.coerceAtLeast(24f)
-        val y = pendingScrollY.coerceAtLeast(24f)
+        val x = clampX(pendingScrollX)
+        val y = clampY(pendingScrollY)
         pendingWheel = 0
         pendingPan = 0
         if (w != 0 || p != 0) {
-            dispatchScrollGesture(x, y, w, p)
+            dispatchScrollInternal(x, y, w, p, allowGesture = true, onDone = null)
         }
     }
 
@@ -62,12 +77,24 @@ class RishPadAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        activeDragStroke = null
+        synchronized(dragLock) {
+            isDragSessionActive = false
+            dragStrokeInFlight = false
+            activeDragStroke = null
+            pendingEndDrag = false
+        }
+        scrollGestureInFlight = false
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(flushScrollRunnable)
-        activeDragStroke = null
+        synchronized(dragLock) {
+            isDragSessionActive = false
+            dragStrokeInFlight = false
+            activeDragStroke = null
+            pendingEndDrag = false
+        }
+        scrollGestureInFlight = false
         if (instanceRef?.get() === this) {
             instanceRef = null
         }
@@ -75,28 +102,107 @@ class RishPadAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun performTapAt(xPx: Float, yPx: Float) {
-        val x = xPx.coerceAtLeast(1f)
-        val y = yPx.coerceAtLeast(1f)
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    fun setDisplayBounds(widthPx: Float, heightPx: Float) {
+        if (widthPx > 100f && heightPx > 100f) {
+            maxDisplayWidthPx = widthPx
+            maxDisplayHeightPx = heightPx
+        }
     }
 
-    private val dragLock = Any()
+    private fun clampX(xPx: Float): Float =
+        xPx.coerceIn(1f, (maxDisplayWidthPx - 2f).coerceAtLeast(2f))
+
+    private fun clampY(yPx: Float): Float =
+        yPx.coerceIn(1f, (maxDisplayHeightPx - 2f).coerceAtLeast(2f))
+
+    fun performTapAt(xPx: Float, yPx: Float, onComplete: (() -> Unit)? = null) {
+        val x = clampX(xPx)
+        val y = clampY(yPx)
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 42L)
+        val callback = if (onComplete != null) {
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) = onComplete()
+                override fun onCancelled(gestureDescription: GestureDescription?) = onComplete()
+            }
+        } else {
+            null
+        }
+        val dispatched = runCatching {
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), callback, mainHandler)
+        }.getOrDefault(false)
+        if (!dispatched) {
+            onComplete?.invoke()
+        }
+    }
+
+    fun performSwipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 170L,
+        onComplete: (() -> Unit)? = null
+    ) {
+        val sx = clampX(startX)
+        val sy = clampY(startY)
+        val ex = clampX(endX)
+        val ey = clampY(endY)
+        if (abs(ex - sx) < 4f && abs(ey - sy) < 4f) {
+            performTapAt(ex, ey, onComplete)
+            return
+        }
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(60L, 600L))
+        val callback = if (onComplete != null) {
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) = onComplete()
+                override fun onCancelled(gestureDescription: GestureDescription?) = onComplete()
+            }
+        } else {
+            null
+        }
+        val dispatched = runCatching {
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), callback, mainHandler)
+        }.getOrDefault(false)
+        if (!dispatched) {
+            onComplete?.invoke()
+        }
+    }
 
     fun beginDragAt(xPx: Float, yPx: Float) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val x = clampX(xPx)
+        val y = clampY(yPx)
+        val initialStroke: GestureDescription.StrokeDescription
         synchronized(dragLock) {
-            val x = xPx.coerceAtLeast(1f)
-            val y = yPx.coerceAtLeast(1f)
-            lastDragX = x
-            lastDragY = y
+            isDragSessionActive = true
+            pendingEndDrag = false
+            dragStrokeInFlight = true
+            lastSentDragX = x
+            lastSentDragY = y
+            pendingDragX = x
+            pendingDragY = y
             val path = Path().apply { moveTo(x, y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, 40L, true)
-            activeDragStroke = stroke
-            runCatching {
-                dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+            initialStroke = GestureDescription.StrokeDescription(path, 0L, 24L, true)
+            activeDragStroke = initialStroke
+        }
+
+        val ok = runCatching {
+            dispatchGesture(
+                GestureDescription.Builder().addStroke(initialStroke).build(),
+                dragCallback,
+                mainHandler
+            )
+        }.getOrDefault(false)
+        if (!ok) {
+            synchronized(dragLock) {
+                dragStrokeInFlight = false
+                isDragSessionActive = false
+                activeDragStroke = null
             }
         }
     }
@@ -104,21 +210,12 @@ class RishPadAccessibilityService : AccessibilityService() {
     fun moveDragTo(xPx: Float, yPx: Float) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         synchronized(dragLock) {
-            val prev = activeDragStroke ?: return
-            val x = xPx.coerceAtLeast(1f)
-            val y = yPx.coerceAtLeast(1f)
-            if (x == lastDragX && y == lastDragY) return
-            val path = Path().apply {
-                moveTo(lastDragX, lastDragY)
-                lineTo(x, y)
-            }
-            lastDragX = x
-            lastDragY = y
-            runCatching {
-                val next = prev.continueStroke(path, 0L, 24L, true)
-                activeDragStroke = next
-                dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, null)
-            }
+            if (!isDragSessionActive) return
+            pendingDragX = clampX(xPx)
+            pendingDragY = clampY(yPx)
+        }
+        if (!dragStrokeInFlight) {
+            pumpNextDragSegment()
         }
     }
 
@@ -127,50 +224,272 @@ class RishPadAccessibilityService : AccessibilityService() {
             performTapAt(xPx, yPx)
             return
         }
+        var shouldTapFallback = false
         synchronized(dragLock) {
-            val prev = activeDragStroke
-            activeDragStroke = null
-            if (prev == null) {
-                performTapAt(xPx, yPx)
-                return
+            pendingDragX = clampX(xPx)
+            pendingDragY = clampY(yPx)
+            if (!isDragSessionActive || activeDragStroke == null) {
+                isDragSessionActive = false
+                dragStrokeInFlight = false
+                pendingEndDrag = false
+                activeDragStroke = null
+                shouldTapFallback = true
+            } else {
+                pendingEndDrag = true
             }
-            val x = xPx.coerceAtLeast(1f)
-            val y = yPx.coerceAtLeast(1f)
-            val path = Path().apply {
-                moveTo(lastDragX, lastDragY)
-                lineTo(x, y)
+        }
+        if (shouldTapFallback) {
+            performTapAt(xPx, yPx)
+        } else if (!dragStrokeInFlight) {
+            pumpNextDragSegment()
+        }
+    }
+
+    private val dragCallback = object : GestureResultCallback() {
+        override fun onCompleted(gestureDescription: GestureDescription?) {
+            synchronized(dragLock) {
+                dragStrokeInFlight = false
             }
-            runCatching {
-                val finalStroke = prev.continueStroke(path, 0L, 24L, false)
-                dispatchGesture(GestureDescription.Builder().addStroke(finalStroke).build(), null, null)
-            }.onFailure {
-                performTapAt(x, y)
+            pumpNextDragSegment()
+        }
+
+        override fun onCancelled(gestureDescription: GestureDescription?) {
+            synchronized(dragLock) {
+                dragStrokeInFlight = false
+                isDragSessionActive = false
+                activeDragStroke = null
+                pendingEndDrag = false
             }
         }
     }
 
+    private fun pumpNextDragSegment() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nextStroke: GestureDescription.StrokeDescription?
+        val finishing: Boolean
+        synchronized(dragLock) {
+            if (dragStrokeInFlight || !isDragSessionActive) return
+            val prev = activeDragStroke ?: run {
+                isDragSessionActive = false
+                return
+            }
+            finishing = pendingEndDrag
+            val fromX = lastSentDragX
+            val fromY = lastSentDragY
+            val toX = pendingDragX
+            val toY = pendingDragY
+            val moved = abs(toX - fromX) >= 0.5f || abs(toY - fromY) >= 0.5f
+            val path = Path().apply {
+                moveTo(fromX, fromY)
+                if (moved) lineTo(toX, toY)
+            }
+            val duration = when {
+                finishing -> 18L
+                moved -> 18L
+                else -> 45L
+            }
+            nextStroke = runCatching {
+                prev.continueStroke(path, 0L, duration, !finishing)
+            }.getOrNull()
+
+            if (nextStroke == null) {
+                isDragSessionActive = false
+                activeDragStroke = null
+                pendingEndDrag = false
+                return
+            }
+
+            lastSentDragX = toX
+            lastSentDragY = toY
+            if (finishing) {
+                isDragSessionActive = false
+                activeDragStroke = null
+                pendingEndDrag = false
+                dragStrokeInFlight = false
+            } else {
+                activeDragStroke = nextStroke
+                dragStrokeInFlight = true
+            }
+        }
+
+        if (nextStroke != null) {
+            val ok = runCatching {
+                dispatchGesture(
+                    GestureDescription.Builder().addStroke(nextStroke).build(),
+                    if (finishing) null else dragCallback,
+                    mainHandler
+                )
+            }.getOrDefault(false)
+            if (!ok) {
+                synchronized(dragLock) {
+                    dragStrokeInFlight = false
+                    isDragSessionActive = false
+                    activeDragStroke = null
+                }
+            }
+        }
+    }
+
+    /**
+     * Scrolls via AccessibilityNodeInfo actions directly (works even while Screen Pad overlay is active!)
+     * or falls back to a coalesced non-overlapping swipe gesture when target doesn't expose scrollable nodes.
+     */
+    fun tryNativeNodeScrollAt(xPx: Float, yPx: Float, wheelDelta: Int, panDelta: Int): Boolean {
+        val x = clampX(xPx).toInt()
+        val y = clampY(yPx).toInt()
+        val windowList = runCatching { windows }.getOrNull().orEmpty()
+        for (win in windowList.sortedByDescending { it.layer }) {
+            val root = runCatching { win.root }.getOrNull() ?: continue
+            val pkg = root.packageName?.toString().orEmpty()
+            // Skip RishPad's own overlay window when in Screen Pad mode so we hit the app underneath
+            if (win.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                pkg == packageName
+            ) {
+                continue
+            }
+            val bounds = Rect()
+            win.getBoundsInScreen(bounds)
+            if (!bounds.contains(x, y)) continue
+            if (tryScrollNodeRecursive(root, x, y, wheelDelta, panDelta)) {
+                return true
+            }
+        }
+        val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+        if (activeRoot != null && activeRoot.packageName?.toString() != packageName) {
+            return tryScrollNodeRecursive(activeRoot, x, y, wheelDelta, panDelta)
+        }
+        return false
+    }
+
+    private fun tryScrollNodeRecursive(
+        node: AccessibilityNodeInfo,
+        x: Int,
+        y: Int,
+        wheelDelta: Int,
+        panDelta: Int
+    ): Boolean {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (!rect.contains(x, y)) return false
+
+        for (i in node.childCount - 1 downTo 0) {
+            val child = node.getChild(i) ?: continue
+            if (tryScrollNodeRecursive(child, x, y, wheelDelta, panDelta)) {
+                return true
+            }
+        }
+
+        if (!node.isScrollable) return false
+
+        if (wheelDelta != 0) {
+            val action = if (wheelDelta > 0) {
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
+            } else {
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
+            }
+            val fallback = if (wheelDelta > 0) {
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            } else {
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            }
+            if (node.performAction(action) || node.performAction(fallback)) {
+                return true
+            }
+        }
+        if (panDelta != 0) {
+            val action = if (panDelta > 0) {
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
+            } else {
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
+            }
+            val fallback = if (panDelta > 0) {
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            } else {
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            }
+            if (node.performAction(action) || node.performAction(fallback)) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun queueScrollAt(xPx: Float, yPx: Float, wheelDelta: Int, panDelta: Int) {
+        if (tryNativeNodeScrollAt(xPx, yPx, wheelDelta, panDelta)) {
+            return
+        }
         pendingScrollX = xPx
         pendingScrollY = yPx
         pendingWheel += wheelDelta
         pendingPan += panDelta
         if (!scrollRunnableScheduled) {
             scrollRunnableScheduled = true
-            mainHandler.postDelayed(flushScrollRunnable, 85L)
+            mainHandler.postDelayed(flushScrollRunnable, 110L)
         }
     }
 
-    private fun dispatchScrollGesture(x: Float, y: Float, wheelDelta: Int, panDelta: Int) {
-        val dy = (wheelDelta * 68f).coerceIn(-420f, 420f)
-        val dx = (panDelta * 68f).coerceIn(-420f, 420f)
-        if (dx == 0f && dy == 0f) return
+    fun dispatchScrollSwipeDirect(
+        xPx: Float,
+        yPx: Float,
+        wheelDelta: Int,
+        panDelta: Int,
+        onComplete: (() -> Unit)? = null
+    ) {
+        dispatchScrollInternal(clampX(xPx), clampY(yPx), wheelDelta, panDelta, allowGesture = true, onDone = onComplete)
+    }
 
+    private fun dispatchScrollInternal(
+        x: Float,
+        y: Float,
+        wheelDelta: Int,
+        panDelta: Int,
+        allowGesture: Boolean,
+        onDone: (() -> Unit)?
+    ) {
+        if (tryNativeNodeScrollAt(x, y, wheelDelta, panDelta)) {
+            onDone?.invoke()
+            return
+        }
+        if (!allowGesture || scrollGestureInFlight) {
+            onDone?.invoke()
+            return
+        }
+        val dy = (wheelDelta * 96f).coerceIn(-560f, 560f)
+        val dx = (panDelta * 96f).coerceIn(-560f, 560f)
+        if (abs(dx) < 8f && abs(dy) < 8f) {
+            onDone?.invoke()
+            return
+        }
+
+        val endX = clampX(x + dx)
+        val endY = clampY(y + dy)
         val path = Path().apply {
             moveTo(x, y)
-            lineTo((x + dx).coerceAtLeast(1f), (y + dy).coerceAtLeast(1f))
+            lineTo(endX, endY)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 140L)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        scrollGestureInFlight = true
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 150L)
+        val ok = runCatching {
+            dispatchGesture(
+                GestureDescription.Builder().addStroke(stroke).build(),
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        scrollGestureInFlight = false
+                        onDone?.invoke()
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        scrollGestureInFlight = false
+                        onDone?.invoke()
+                    }
+                },
+                mainHandler
+            )
+        }.getOrDefault(false)
+        if (!ok) {
+            scrollGestureInFlight = false
+            onDone?.invoke()
+        }
     }
 
     fun performBackAction() {
@@ -247,11 +566,11 @@ class RishPadAccessibilityService : AccessibilityService() {
             HidKeyCodes.KEY_RIGHT -> moveCursorOrScroll(1, cursorX, cursorY, 0, 2)
             HidKeyCodes.KEY_UP -> {
                 val focused = findFocusedInputNode()
-                if (focused != null) moveCursorBy(focused, -16) else dispatchScrollGesture(cursorX, cursorY, 3, 0)
+                if (focused != null) moveCursorBy(focused, -16) else dispatchScrollInternal(clampX(cursorX), clampY(cursorY), 3, 0, allowGesture = true, onDone = null)
             }
             HidKeyCodes.KEY_DOWN -> {
                 val focused = findFocusedInputNode()
-                if (focused != null) moveCursorBy(focused, 16) else dispatchScrollGesture(cursorX, cursorY, -3, 0)
+                if (focused != null) moveCursorBy(focused, 16) else dispatchScrollInternal(clampX(cursorX), clampY(cursorY), -3, 0, allowGesture = true, onDone = null)
             }
             HidKeyCodes.KEY_HOME -> findFocusedInputNode()?.let { setSelection(it, 0) }
             HidKeyCodes.KEY_END -> findFocusedInputNode()?.let { setSelection(it, currentEditableText(it).length) }
@@ -286,7 +605,7 @@ class RishPadAccessibilityService : AccessibilityService() {
         if (focused != null) {
             moveCursorBy(focused, delta)
         } else {
-            dispatchScrollGesture(cursorX, cursorY, wheel, pan)
+            dispatchScrollInternal(clampX(cursorX), clampY(cursorY), wheel, pan, allowGesture = true, onDone = null)
         }
     }
 
@@ -330,7 +649,6 @@ class RishPadAccessibilityService : AccessibilityService() {
         if (setOk) {
             setSelection(node, lo + addition.length)
         } else {
-            // Fallback via Clipboard + ACTION_PASTE for custom EditTexts / WebViews
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
             cm.setPrimaryClip(ClipData.newPlainText("rishpad_hid", addition))
             node.performAction(AccessibilityNodeInfo.ACTION_PASTE)

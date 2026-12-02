@@ -11,7 +11,9 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
@@ -78,6 +80,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.MainActivity
 import com.example.R
 import com.example.uhid.DaemonBridgeMode
+import com.example.uhid.ScreenPadPassthroughController
 import com.example.uhid.UhidBusEngine
 import com.example.uhid.UhidProtocol
 import com.example.ui.components.GuiderCursorOverlay
@@ -111,13 +114,26 @@ class FloatingTrackpadService : Service() {
     private var trackpadLifecycleOwner: OverlayLifecycleOwner? = null
     private var keyboardLifecycleOwner: OverlayLifecycleOwner? = null
     private var screenPadParams: WindowManager.LayoutParams? = null
+    private var cursorParams: WindowManager.LayoutParams? = null
     private var trackpadParams: WindowManager.LayoutParams? = null
     private var keyboardParams: WindowManager.LayoutParams? = null
     private var screenWidthPx by mutableFloatStateOf(1080f)
     private var screenHeightPx by mutableFloatStateOf(1920f)
     private var screenWidthDp by mutableFloatStateOf(360f)
     private var screenHeightDp by mutableFloatStateOf(780f)
+    private var cursorWindowOriginX by mutableFloatStateOf(0f)
+    private var cursorWindowOriginY by mutableFloatStateOf(0f)
     private var isLandscape by mutableStateOf(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val screenPadPassthroughController = object : ScreenPadPassthroughController {
+        override fun setScreenPadPassthrough(passthrough: Boolean) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                applyScreenPadPassthroughOnMain(passthrough)
+            } else {
+                mainHandler.post { applyScreenPadPassthroughOnMain(passthrough) }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -131,7 +147,14 @@ class FloatingTrackpadService : Service() {
         super.onConfigurationChanged(newConfig)
         updateDisplayMetrics()
         screenPadParams?.let { params ->
+            applyFullscreenOverlayWindowAttributes(params)
             screenPadView?.let { view ->
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+        }
+        cursorParams?.let { params ->
+            applyFullscreenOverlayWindowAttributes(params)
+            cursorView?.let { view ->
                 runCatching { windowManager.updateViewLayout(view, params) }
             }
         }
@@ -146,6 +169,44 @@ class FloatingTrackpadService : Service() {
             keyboardView?.let { view ->
                 runCatching { windowManager.updateViewLayout(view, params) }
             }
+        }
+    }
+
+    private fun applyFullscreenOverlayWindowAttributes(params: WindowManager.LayoutParams) {
+        params.gravity = Gravity.TOP or Gravity.START
+        params.x = 0
+        params.y = 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            params.fitInsetsTypes = 0
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
+    private fun applyScreenPadPassthroughOnMain(passthrough: Boolean) {
+        val spView = screenPadView ?: return
+        val sParams = screenPadParams ?: return
+        val ws = UhidBusEngine.workspaceState.value
+        val active = ws.screenTrackpadMode && ws.overlayRunning
+        val effectivePassthrough = passthrough || !active
+        val desiredFlags = if (effectivePassthrough) {
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        } else {
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        }
+        val desiredVisibility = if (active) View.VISIBLE else View.GONE
+        if (sParams.flags != desiredFlags || spView.visibility != desiredVisibility) {
+            sParams.flags = desiredFlags
+            spView.visibility = desiredVisibility
+            runCatching { windowManager.updateViewLayout(spView, sParams) }
         }
     }
 
@@ -258,9 +319,10 @@ class FloatingTrackpadService : Service() {
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        )
+        ).also { applyFullscreenOverlayWindowAttributes(it) }
         screenPadParams = sParams
 
         val sOwner = OverlayLifecycleOwner().apply { performAttach() }
@@ -277,18 +339,11 @@ class FloatingTrackpadService : Service() {
                     val screenPadActive = wsState.screenTrackpadMode && wsState.overlayRunning
 
                     LaunchedEffect(screenPadActive) {
-                        val spView = screenPadView ?: return@LaunchedEffect
                         if (screenPadActive) {
-                            sParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                            spView.visibility = View.VISIBLE
-                            runCatching { windowManager.updateViewLayout(spView, sParams) }
+                            applyScreenPadPassthroughOnMain(passthrough = false)
                         } else {
-                            sParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                            spView.visibility = View.GONE
-                            runCatching { windowManager.updateViewLayout(spView, sParams) }
+                            UhidBusEngine.setScreenPadTouchActive(false)
+                            applyScreenPadPassthroughOnMain(passthrough = true)
                         }
                     }
 
@@ -298,6 +353,7 @@ class FloatingTrackpadService : Service() {
                                 compact = false,
                                 fillMaxHeightMode = true,
                                 transparentScreenMode = true,
+                                isScreenPadOverlay = true,
                                 sizePreset = wsState.sizePreset,
                                 nativeConfig = wsState.nativeConfig,
                                 longPressToHoldEnabled = wsState.trackpadLongPressEnabled,
@@ -310,6 +366,7 @@ class FloatingTrackpadService : Service() {
             }
         }
         windowManager.addView(screenPadView, sParams)
+        UhidBusEngine.registerScreenPadController(screenPadPassthroughController)
 
         // 2. Draggable Floating Trackpad / Compact Control Bar / Minimized Pill (sits ABOVE screenPadView)
         val tParams = WindowManager.LayoutParams(
@@ -422,7 +479,7 @@ class FloatingTrackpadService : Service() {
         windowManager.addView(keyboardView, kParams)
 
         // 4. Top-most Non-touchable Virtual Mouse Guider Cursor Overlay (uses graphicsLayer via GuiderCursorOverlay)
-        val cursorParams = WindowManager.LayoutParams(
+        val cParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             overlayType,
@@ -431,7 +488,8 @@ class FloatingTrackpadService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        )
+        ).also { applyFullscreenOverlayWindowAttributes(it) }
+        cursorParams = cParams
 
         val cOwner = OverlayLifecycleOwner().apply { performAttach() }
         cursorLifecycleOwner = cOwner
@@ -440,6 +498,12 @@ class FloatingTrackpadService : Service() {
             setViewTreeSavedStateRegistryOwner(cOwner)
             setViewTreeViewModelStoreOwner(cOwner)
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                val loc = IntArray(2)
+                view.getLocationOnScreen(loc)
+                cursorWindowOriginX = loc[0].toFloat()
+                cursorWindowOriginY = loc[1].toFloat()
+            }
             setContent {
                 RishPadTheme {
                     val wsState by UhidBusEngine.workspaceState.collectAsStateWithLifecycle()
@@ -451,6 +515,8 @@ class FloatingTrackpadService : Service() {
                             GuiderCursorOverlay(
                                 stageWidthPx = screenWidthPx,
                                 stageHeightPx = screenHeightPx,
+                                originOffsetX = cursorWindowOriginX,
+                                originOffsetY = cursorWindowOriginY,
                                 showCoordPill = wsState.bridgeMode != DaemonBridgeMode.A11Y_BRIDGE,
                                 nativeDefaultStyle = true
                             )
@@ -459,10 +525,13 @@ class FloatingTrackpadService : Service() {
                 }
             }
         }
-        windowManager.addView(cursorView, cursorParams)
+        windowManager.addView(cursorView, cParams)
     }
 
     private fun detachOverlays() {
+        UhidBusEngine.registerScreenPadController(null)
+        UhidBusEngine.setScreenPadTouchActive(false)
+        mainHandler.removeCallbacksAndMessages(null)
         screenPadView?.let { runCatching { windowManager.removeView(it) } }
         trackpadView?.let { runCatching { windowManager.removeView(it) } }
         keyboardView?.let { runCatching { windowManager.removeView(it) } }
@@ -475,6 +544,10 @@ class FloatingTrackpadService : Service() {
         trackpadView = null
         keyboardView = null
         cursorView = null
+        screenPadParams = null
+        cursorParams = null
+        trackpadParams = null
+        keyboardParams = null
         screenPadLifecycleOwner = null
         trackpadLifecycleOwner = null
         keyboardLifecycleOwner = null

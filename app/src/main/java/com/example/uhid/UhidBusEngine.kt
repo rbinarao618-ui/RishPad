@@ -192,6 +192,10 @@ data class WorkspaceUiState(
     val overlayRunning: Boolean = false
 )
 
+interface ScreenPadPassthroughController {
+    fun setScreenPadPassthrough(passthrough: Boolean)
+}
+
 /**
  * Shared UHID Bus & Hardware Input Bridge Engine.
  * Encodes trackpad gestures & keyboard holds/taps into real struct uhid_event frames and forwards them to:
@@ -230,6 +234,19 @@ object UhidBusEngine {
     @Volatile
     private var lastTelemetryEmitMs = 0L
 
+    @Volatile
+    private var screenPadController: ScreenPadPassthroughController? = null
+    @Volatile
+    private var screenPadTouchActive = false
+    @Volatile
+    private var suppressTrackpadTapUntilMs = 0L
+    @Volatile
+    private var screenPadDeferredDragActive = false
+    private var screenPadDragStartX = 0f
+    private var screenPadDragStartY = 0f
+    private var pendingScreenScrollWheel = 0
+    private var pendingScreenScrollPan = 0
+
     private val keyStateLock = Any()
     private val mouseTapLock = Any()
     private val pendingTapJobs = mutableMapOf<Int, Job>()
@@ -246,6 +263,29 @@ object UhidBusEngine {
     init {
         attachVirtualDevice()
     }
+
+    fun registerScreenPadController(controller: ScreenPadPassthroughController?) {
+        screenPadController = controller
+    }
+
+    fun setScreenPadTouchActive(active: Boolean) {
+        screenPadTouchActive = active
+    }
+
+    fun isSelfTapSuppressed(): Boolean = System.currentTimeMillis() < suppressTrackpadTapUntilMs
+
+    private fun markSelfTapSuppression(durationMs: Long = 130L) {
+        val until = System.currentTimeMillis() + durationMs
+        if (until > suppressTrackpadTapUntilMs) {
+            suppressTrackpadTapUntilMs = until
+        }
+    }
+
+    private fun currentSurfaceFlingerX(s: UhidBusState = _state.value): Float =
+        s.cursorNormX * (s.guiderWidthPx - 1f).coerceAtLeast(1f)
+
+    private fun currentSurfaceFlingerY(s: UhidBusState = _state.value): Float =
+        s.cursorNormY * (s.guiderHeightPx - 1f).coerceAtLeast(1f)
 
     private fun updateMainState(
         syncCursor: Boolean = false,
@@ -424,11 +464,13 @@ object UhidBusEngine {
                 )
             }
             if (probe.mode != null) {
+                UhidDaemonClient.sendDisplayBounds(curr.guiderWidthPx, curr.guiderHeightPx)
                 UhidDaemonClient.sendCursorSync(
-                    curr.cursorNormX * curr.guiderWidthPx,
-                    curr.cursorNormY * curr.guiderHeightPx
+                    currentSurfaceFlingerX(curr),
+                    currentSurfaceFlingerY(curr)
                 )
             }
+            RishPadAccessibilityService.current()?.setDisplayBounds(curr.guiderWidthPx, curr.guiderHeightPx)
         }
     }
 
@@ -533,7 +575,9 @@ object UhidBusEngine {
     fun updateGuiderBounds(widthPx: Float, heightPx: Float) {
         if (widthPx > 10f && heightPx > 10f) {
             val curr = updateMainState { it.copy(guiderWidthPx = widthPx, guiderHeightPx = heightPx) }
-            UhidDaemonClient.sendCursorSync(curr.cursorNormX * widthPx, curr.cursorNormY * heightPx)
+            RishPadAccessibilityService.current()?.setDisplayBounds(widthPx, heightPx)
+            UhidDaemonClient.sendDisplayBounds(widthPx, heightPx)
+            UhidDaemonClient.sendCursorSync(currentSurfaceFlingerX(curr), currentSurfaceFlingerY(curr))
         }
     }
 
@@ -583,7 +627,7 @@ object UhidBusEngine {
         val curr = updateMainState(syncCursor = true, syncHud = true, forceHud = true) {
             it.copy(cursorNormX = 0.5f, cursorNormY = 0.45f)
         }
-        UhidDaemonClient.sendCursorSync(curr.cursorNormX * curr.guiderWidthPx, curr.cursorNormY * curr.guiderHeightPx)
+        UhidDaemonClient.sendCursorSync(currentSurfaceFlingerX(curr), currentSurfaceFlingerY(curr))
     }
 
     fun clearTelemetry() {
@@ -642,7 +686,7 @@ object UhidBusEngine {
         ensureAttached()
         val current = _state.value
         val sign = if (current.naturalScroll) 1f else -1f
-        val scrollStepPx = (current.nativeConfig.density * 7.2f).coerceIn(12f, 34f)
+        val scrollStepPx = (current.nativeConfig.density * 5.2f).coerceIn(10f, 26f)
         fracWheel += (rawDyPx / scrollStepPx) * sign
         fracPan += (rawDxPx / scrollStepPx) * sign
 
@@ -662,6 +706,47 @@ object UhidBusEngine {
         )
     }
 
+    /**
+     * Called when fingers lift from the full-screen Screen Pad overlay so any accumulated
+     * non-accessibility scroll burst can pass cleanly through SurfaceFlinger to the app below.
+     */
+    fun onScreenPadGestureEnded() {
+        screenPadTouchActive = false
+        val w = pendingScreenScrollWheel
+        val p = pendingScreenScrollPan
+        pendingScreenScrollWheel = 0
+        pendingScreenScrollPan = 0
+        if (w == 0 && p == 0) return
+
+        val curr = _state.value
+        if (!curr.screenTrackpadMode || !curr.overlayRunning) return
+        val xPx = currentSurfaceFlingerX(curr)
+        val yPx = currentSurfaceFlingerY(curr)
+        val controller = screenPadController
+        scope.launch {
+            markSelfTapSuppression(150L)
+            controller?.setScreenPadPassthrough(true)
+            delay(18)
+            val daemonMode = UhidDaemonClient.connectedDaemonMode
+            if (daemonMode != null) {
+                UhidDaemonClient.sendCursorSync(xPx, yPx)
+                val report = UhidProtocol.buildMouseHidReport(curr.activeButtonsMask, 0, 0, w.coerceIn(-127, 127), p.coerceIn(-127, 127))
+                UhidDaemonClient.sendUhidFrame(UhidProtocol.buildInput2Event(report))
+                delay(55)
+                controller?.setScreenPadPassthrough(_state.value.activeButtonsMask != 0)
+            } else {
+                val a11y = RishPadAccessibilityService.current()
+                if (a11y != null) {
+                    a11y.dispatchScrollSwipeDirect(xPx, yPx, w, p) {
+                        controller?.setScreenPadPassthrough(_state.value.activeButtonsMask != 0)
+                    }
+                } else {
+                    controller?.setScreenPadPassthrough(_state.value.activeButtonsMask != 0)
+                }
+            }
+        }
+    }
+
     fun setMouseButton(buttonBit: Int, pressed: Boolean) {
         ensureAttached()
         if (pressed) {
@@ -669,7 +754,8 @@ object UhidBusEngine {
                 pendingTapJobs.remove(buttonBit)?.cancel()
             }
         }
-        val currentMask = _state.value.activeButtonsMask
+        val curr = _state.value
+        val currentMask = curr.activeButtonsMask
         val nextMask = if (pressed) currentMask or buttonBit else currentMask and buttonBit.inv()
         if (nextMask != currentMask || pressed) {
             val label = when (buttonBit) {
@@ -678,6 +764,97 @@ object UhidBusEngine {
                 UhidProtocol.MOUSE_BTN_MIDDLE -> "MMB"
                 else -> "BTN"
             }
+
+            val inOverlayScreenPad = curr.screenTrackpadMode && curr.overlayRunning
+            val xPx = currentSurfaceFlingerX(curr)
+            val yPx = currentSurfaceFlingerY(curr)
+
+            // Case 1: Finger is currently sliding on full-screen Screen Pad (2-click swipe or long-press hold).
+            // Defer real system injection until release so Screen Pad doesn't hijack/cancel the user's swipe!
+            if (pressed && inOverlayScreenPad && screenPadTouchActive && buttonBit == UhidProtocol.MOUSE_BTN_LEFT) {
+                if (!screenPadDeferredDragActive) {
+                    screenPadDeferredDragActive = true
+                    screenPadDragStartX = xPx
+                    screenPadDragStartY = yPx
+                }
+                updateMainState(syncCursor = true, syncHud = true, forceHud = true, syncWorkspace = true) { state ->
+                    state.copy(
+                        activeButtonsMask = nextMask,
+                        lastClickPulseId = clickIdGen.getAndIncrement(),
+                        lastClickLabel = label
+                    )
+                }
+                return
+            }
+
+            if (!pressed && screenPadDeferredDragActive && buttonBit == UhidProtocol.MOUSE_BTN_LEFT) {
+                screenPadDeferredDragActive = false
+                val startX = screenPadDragStartX
+                val startY = screenPadDragStartY
+                val endX = xPx
+                val endY = yPx
+                updateMainState(syncCursor = true, syncHud = true, forceHud = true, syncWorkspace = true) { state ->
+                    state.copy(activeButtonsMask = nextMask)
+                }
+                val controller = screenPadController
+                scope.launch {
+                    markSelfTapSuppression(180L)
+                    controller?.setScreenPadPassthrough(true)
+                    delay(20)
+                    val daemonMode = UhidDaemonClient.connectedDaemonMode
+                    if (daemonMode != null) {
+                        UhidDaemonClient.sendCursorSync(startX, startY)
+                        UhidDaemonClient.sendUhidFrame(
+                            UhidProtocol.buildInput2Event(UhidProtocol.buildMouseHidReport(UhidProtocol.MOUSE_BTN_LEFT, 0, 0))
+                        )
+                        val steps = 6
+                        val stepDx = (endX - startX) / steps
+                        val stepDy = (endY - startY) / steps
+                        repeat(steps) {
+                            delay(14)
+                            UhidDaemonClient.sendUhidFrame(
+                                UhidProtocol.buildInput2Event(
+                                    UhidProtocol.buildMouseHidReport(
+                                        UhidProtocol.MOUSE_BTN_LEFT,
+                                        stepDx.roundToInt().coerceIn(-127, 127),
+                                        stepDy.roundToInt().coerceIn(-127, 127)
+                                    )
+                                )
+                            )
+                        }
+                        delay(18)
+                        UhidDaemonClient.sendUhidFrame(
+                            UhidProtocol.buildInput2Event(UhidProtocol.buildMouseHidReport(0, 0, 0))
+                        )
+                        UhidDaemonClient.sendCursorSync(endX, endY)
+                        delay(55)
+                        controller?.setScreenPadPassthrough(_state.value.activeButtonsMask != 0)
+                    } else {
+                        val a11y = RishPadAccessibilityService.current()
+                        if (a11y != null) {
+                            a11y.performSwipe(startX, startY, endX, endY, 175L) {
+                                controller?.setScreenPadPassthrough(_state.value.activeButtonsMask != 0)
+                            }
+                        } else {
+                            controller?.setScreenPadPassthrough(_state.value.activeButtonsMask != 0)
+                        }
+                    }
+                }
+                return
+            }
+
+            // Case 2: Pressing LMB/MMB/RMB from the floating control bar during Screen Pad -> pass through immediately!
+            if (inOverlayScreenPad && !screenPadTouchActive) {
+                markSelfTapSuppression(130L)
+                if (pressed) {
+                    screenPadController?.setScreenPadPassthrough(true)
+                }
+            }
+
+            if (pressed || nextMask == 0) {
+                UhidDaemonClient.sendCursorSync(xPx, yPx)
+            }
+
             emitMousePacket(
                 buttonsMask = nextMask,
                 dx = 0,
@@ -691,9 +868,6 @@ object UhidBusEngine {
             // Zero-Wireless-Debugging On-Device Accessibility dispatch
             if (UhidDaemonClient.connectedDaemonMode == null && _state.value.overlayRunning) {
                 val a11y = RishPadAccessibilityService.current()
-                val curr = _state.value
-                val xPx = curr.cursorNormX * curr.guiderWidthPx
-                val yPx = curr.cursorNormY * curr.guiderHeightPx
                 if (a11y != null) {
                     if (buttonBit == UhidProtocol.MOUSE_BTN_LEFT) {
                         if (pressed && (currentMask and UhidProtocol.MOUSE_BTN_LEFT) == 0) {
@@ -709,10 +883,113 @@ object UhidBusEngine {
                     }
                 }
             }
+
+            if (inOverlayScreenPad && !pressed && nextMask == 0 && !screenPadTouchActive) {
+                val controller = screenPadController
+                scope.launch {
+                    delay(65)
+                    if (_state.value.activeButtonsMask == 0 && _state.value.screenTrackpadMode) {
+                        controller?.setScreenPadPassthrough(false)
+                    }
+                }
+            }
         }
     }
 
     fun tapMouseButton(buttonBit: Int) {
+        ensureAttached()
+        markSelfTapSuppression(130L)
+        val curr = _state.value
+        val inOverlayScreenPad = curr.screenTrackpadMode && curr.overlayRunning
+        val controller = screenPadController
+
+        if (inOverlayScreenPad && controller != null) {
+            val tapJob = scope.launch {
+                val snap = _state.value
+                val xPx = currentSurfaceFlingerX(snap)
+                val yPx = currentSurfaceFlingerY(snap)
+                controller.setScreenPadPassthrough(true)
+                delay(18) // Commit FLAG_NOT_TOUCHABLE in SurfaceFlinger/InputDispatcher before click
+
+                val daemonMode = UhidDaemonClient.connectedDaemonMode
+                if (daemonMode != null) {
+                    UhidDaemonClient.sendCursorSync(xPx, yPx)
+                    emitMousePacket(
+                        buttonsMask = buttonBit,
+                        dx = 0,
+                        dy = 0,
+                        wheel = 0,
+                        pan = 0,
+                        channel = UhidPacketChannel.MOUSE,
+                        clickPulseLabel = when (buttonBit) {
+                            UhidProtocol.MOUSE_BTN_LEFT -> "LMB"
+                            UhidProtocol.MOUSE_BTN_RIGHT -> "RMB"
+                            UhidProtocol.MOUSE_BTN_MIDDLE -> "MMB"
+                            else -> "BTN"
+                        }
+                    )
+                    delay(42)
+                    emitMousePacket(
+                        buttonsMask = 0,
+                        dx = 0,
+                        dy = 0,
+                        wheel = 0,
+                        pan = 0,
+                        channel = UhidPacketChannel.MOUSE
+                    )
+                    delay(45)
+                    if (_state.value.activeButtonsMask == 0) {
+                        controller.setScreenPadPassthrough(false)
+                    }
+                } else {
+                    val a11y = RishPadAccessibilityService.current()
+                    updateMainState(syncCursor = true, syncHud = true, forceHud = true) { state ->
+                        state.copy(
+                            lastClickPulseId = clickIdGen.getAndIncrement(),
+                            lastClickLabel = when (buttonBit) {
+                                UhidProtocol.MOUSE_BTN_LEFT -> "LMB"
+                                UhidProtocol.MOUSE_BTN_RIGHT -> "RMB"
+                                UhidProtocol.MOUSE_BTN_MIDDLE -> "MMB"
+                                else -> "BTN"
+                            }
+                        )
+                    }
+                    if (a11y != null) {
+                        when (buttonBit) {
+                            UhidProtocol.MOUSE_BTN_LEFT -> a11y.performTapAt(xPx, yPx) {
+                                scope.launch {
+                                    delay(35)
+                                    if (_state.value.activeButtonsMask == 0) {
+                                        controller.setScreenPadPassthrough(false)
+                                    }
+                                }
+                            }
+                            UhidProtocol.MOUSE_BTN_RIGHT -> {
+                                a11y.performBackAction()
+                                delay(45)
+                                controller.setScreenPadPassthrough(false)
+                            }
+                            UhidProtocol.MOUSE_BTN_MIDDLE -> {
+                                a11y.performHomeAction()
+                                delay(45)
+                                controller.setScreenPadPassthrough(false)
+                            }
+                            else -> controller.setScreenPadPassthrough(false)
+                        }
+                    } else {
+                        delay(45)
+                        controller.setScreenPadPassthrough(false)
+                    }
+                }
+            }
+            synchronized(mouseTapLock) {
+                pendingTapJobs.remove(buttonBit)?.cancel()
+                pendingTapJobs[buttonBit] = tapJob
+            }
+            return
+        }
+
+        // Standard (non-Screen-Pad) tap
         setMouseButton(buttonBit, true)
         val releaseJob = scope.launch {
             delay(55)
@@ -967,19 +1244,32 @@ object UhidBusEngine {
         channel: UhidPacketChannel,
         clickPulseLabel: String = ""
     ) {
-        val report = UhidProtocol.buildMouseHidReport(buttonsMask, dx, dy, wheel, pan)
+        val prevState = _state.value
+        val inScreenPadActive = prevState.screenTrackpadMode && prevState.overlayRunning && screenPadTouchActive
+        val skipLiveWheelForScreenPad = inScreenPadActive && (wheel != 0 || pan != 0)
+
+        val report = UhidProtocol.buildMouseHidReport(
+            buttonsMask,
+            dx,
+            dy,
+            if (skipLiveWheelForScreenPad) 0 else wheel,
+            if (skipLiveWheelForScreenPad) 0 else pan
+        )
         val uhidEvent = UhidProtocol.buildInput2Event(report)
 
-        UhidDaemonClient.sendUhidFrame(uhidEvent)
+        if (!skipLiveWheelForScreenPad || dx != 0 || dy != 0) {
+            UhidDaemonClient.sendUhidFrame(uhidEvent)
+        }
 
         val decoded = UhidProtocol.decodeMouseInput2Event(uhidEvent) ?: return
-        val prevState = _state.value
-        val w = prevState.guiderWidthPx.coerceAtLeast(360f)
-        val h = prevState.guiderHeightPx.coerceAtLeast(640f)
+        val w = prevState.guiderWidthPx.coerceAtLeast(100f)
+        val h = prevState.guiderHeightPx.coerceAtLeast(100f)
+        val maxW = (w - 1f).coerceAtLeast(1f)
+        val maxH = (h - 1f).coerceAtLeast(1f)
         val isDiscreteMouseChange = clickPulseLabel.isNotEmpty() ||
             decoded.buttonsMask != prevState.activeButtonsMask ||
-            decoded.wheel != 0 ||
-            decoded.pan != 0
+            wheel != 0 ||
+            pan != 0
 
         val now = System.currentTimeMillis()
         val shouldFormatHudHex = isDiscreteMouseChange || (now - lastHudEmitMs >= 45L)
@@ -991,8 +1281,8 @@ object UhidBusEngine {
             forceHud = isDiscreteMouseChange,
             syncWorkspace = decoded.buttonsMask != prevState.activeButtonsMask
         ) { state ->
-            val nextX = (state.cursorNormX + decoded.dx / w).coerceIn(0.02f, 0.98f)
-            val nextY = (state.cursorNormY + decoded.dy / h).coerceIn(0.02f, 0.98f)
+            val nextX = (state.cursorNormX + decoded.dx / maxW).coerceIn(0f, 1f)
+            val nextY = (state.cursorNormY + decoded.dy / maxH).coerceIn(0f, 1f)
             val nextPulseId = if (clickPulseLabel.isNotEmpty()) clickIdGen.getAndIncrement() else state.lastClickPulseId
             val nextPulseLabel = if (clickPulseLabel.isNotEmpty()) clickPulseLabel else state.lastClickLabel
             state.copy(
@@ -1001,24 +1291,40 @@ object UhidBusEngine {
                 activeButtonsMask = decoded.buttonsMask,
                 lastMouseDx = decoded.dx,
                 lastMouseDy = decoded.dy,
-                lastWheel = decoded.wheel,
+                lastWheel = wheel,
                 lastReportHex = reportHex,
-                scrollAccumulator = state.scrollAccumulator + decoded.wheel,
+                scrollAccumulator = state.scrollAccumulator + wheel,
                 lastClickPulseId = nextPulseId,
                 lastClickLabel = nextPulseLabel
             )
         }
 
+        val curXPx = curr.cursorNormX * maxW
+        val curYPx = curr.cursorNormY * maxH
+
         if (UhidDaemonClient.connectedDaemonMode == null && curr.overlayRunning) {
             val a11y = RishPadAccessibilityService.current()
             if (a11y != null) {
-                if ((decoded.buttonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0 && (decoded.dx != 0 || decoded.dy != 0)) {
-                    a11y.moveDragTo(curr.cursorNormX * w, curr.cursorNormY * h)
+                if (!screenPadDeferredDragActive &&
+                    (decoded.buttonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0 &&
+                    (decoded.dx != 0 || decoded.dy != 0)
+                ) {
+                    a11y.moveDragTo(curXPx, curYPx)
                 }
-                if (decoded.wheel != 0 || decoded.pan != 0) {
-                    a11y.queueScrollAt(curr.cursorNormX * w, curr.cursorNormY * h, decoded.wheel, decoded.pan)
+                if (wheel != 0 || pan != 0) {
+                    if (inScreenPadActive) {
+                        if (!a11y.tryNativeNodeScrollAt(curXPx, curYPx, wheel, pan)) {
+                            pendingScreenScrollWheel = (pendingScreenScrollWheel + wheel).coerceIn(-40, 40)
+                            pendingScreenScrollPan = (pendingScreenScrollPan + pan).coerceIn(-40, 40)
+                        }
+                    } else {
+                        a11y.queueScrollAt(curXPx, curYPx, wheel, pan)
+                    }
                 }
             }
+        } else if (skipLiveWheelForScreenPad) {
+            pendingScreenScrollWheel = (pendingScreenScrollWheel + wheel).coerceIn(-40, 40)
+            pendingScreenScrollPan = (pendingScreenScrollPan + pan).coerceIn(-40, 40)
         }
 
         if (isDiscreteMouseChange || now - lastTelemetryEmitMs >= 60L) {
