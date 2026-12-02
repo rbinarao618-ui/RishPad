@@ -16,6 +16,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -127,10 +128,27 @@ class FloatingTrackpadService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val screenPadPassthroughController = object : ScreenPadPassthroughController {
         override fun setScreenPadPassthrough(passthrough: Boolean) {
+            setScreenPadPassthrough(passthrough) {}
+        }
+
+        override fun setScreenPadPassthrough(passthrough: Boolean, onCommitted: () -> Unit) {
+            val applyTask = Runnable {
+                val changed = applyScreenPadPassthroughOnMain(passthrough)
+                if (passthrough) {
+                    val settleMs = if (changed) 18L else 4L
+                    Choreographer.getInstance().postFrameCallback {
+                        Choreographer.getInstance().postFrameCallback {
+                            mainHandler.postDelayed({ onCommitted() }, settleMs)
+                        }
+                    }
+                } else {
+                    onCommitted()
+                }
+            }
             if (Looper.myLooper() == Looper.getMainLooper()) {
-                applyScreenPadPassthroughOnMain(passthrough)
+                applyTask.run()
             } else {
-                mainHandler.post { applyScreenPadPassthroughOnMain(passthrough) }
+                mainHandler.post(applyTask)
             }
         }
     }
@@ -186,9 +204,9 @@ class FloatingTrackpadService : Service() {
         }
     }
 
-    private fun applyScreenPadPassthroughOnMain(passthrough: Boolean) {
-        val spView = screenPadView ?: return
-        val sParams = screenPadParams ?: return
+    private fun applyScreenPadPassthroughOnMain(passthrough: Boolean): Boolean {
+        val spView = screenPadView ?: return false
+        val sParams = screenPadParams ?: return false
         val ws = UhidBusEngine.workspaceState.value
         val active = ws.screenTrackpadMode && ws.overlayRunning
         val effectivePassthrough = passthrough || !active
@@ -202,12 +220,18 @@ class FloatingTrackpadService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         }
-        val desiredVisibility = if (active) View.VISIBLE else View.GONE
+        val desiredVisibility = when {
+            !active -> View.GONE
+            effectivePassthrough -> View.INVISIBLE
+            else -> View.VISIBLE
+        }
         if (sParams.flags != desiredFlags || spView.visibility != desiredVisibility) {
             sParams.flags = desiredFlags
             spView.visibility = desiredVisibility
             runCatching { windowManager.updateViewLayout(spView, sParams) }
+            return true
         }
+        return false
     }
 
     private fun updateDisplayMetrics() {

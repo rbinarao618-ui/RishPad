@@ -136,9 +136,9 @@ fun VirtualTrackpadSurface(
     val trailPoints = remember { mutableStateListOf<Offset>() }
     var lastTapTimeMs by remember { mutableStateOf(0L) }
     val resolvedHeight = heightDp ?: (if (compact) sizePreset.floatingTrackpadHeightDp.dp else sizePreset.inAppTrackpadHeightDp.dp)
-    val touchSlop = nativeConfig.touchSlopPx.coerceAtLeast(10f)
+    val touchSlop = nativeConfig.touchSlopPx.coerceAtLeast(16f)
     val doubleTapMs = nativeConfig.doubleTapTimeoutMs.coerceIn(320L, 480L)
-    val tapMaxMs = nativeConfig.tapTimeoutMs.coerceAtLeast(240L)
+    val tapMaxMs = nativeConfig.tapTimeoutMs.coerceAtLeast(280L)
     val longPressMs = nativeConfig.longPressTimeoutMs.coerceIn(250L, 1200L)
     val cornerRadius = if (fillMaxHeightMode) 0.dp else 16.dp
     val surfaceShape = RoundedCornerShape(cornerRadius)

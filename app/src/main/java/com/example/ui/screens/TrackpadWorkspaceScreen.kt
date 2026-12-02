@@ -661,7 +661,12 @@ private fun BridgeAndWirelessSection(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FilledTonalButton(
-                    onClick = { UhidBusEngine.toggleScreenTrackpadMode() },
+                    onClick = {
+                        if (!workspaceState.screenTrackpadMode && !workspaceState.overlayRunning && overlayPermissionGranted) {
+                            onToggleOverlay()
+                        }
+                        UhidBusEngine.toggleScreenTrackpadMode()
+                    },
                     modifier = Modifier
                         .weight(1.1f)
                         .height(40.dp)
