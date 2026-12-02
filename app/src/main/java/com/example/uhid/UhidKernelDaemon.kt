@@ -690,10 +690,20 @@ object UhidKernelDaemon {
     private fun injectKeyboardReport(report: DecodedKeyboardReport) {
         val now = SystemClock.uptimeMillis()
         val meta = HidKeyCodes.toAndroidMetaState(report.modifierMask)
-        val targetKeyCodes = report.keyCodes
-            .map { HidKeyCodes.toAndroidKeyCode(it) }
-            .filter { it != KeyEvent.KEYCODE_UNKNOWN }
-            .toSet()
+        val targetKeyCodes = buildSet {
+            if (report.modifierMask and HidKeyCodes.MOD_LEFT_CTRL != 0) add(KeyEvent.KEYCODE_CTRL_LEFT)
+            if (report.modifierMask and HidKeyCodes.MOD_RIGHT_CTRL != 0) add(KeyEvent.KEYCODE_CTRL_RIGHT)
+            if (report.modifierMask and HidKeyCodes.MOD_LEFT_SHIFT != 0) add(KeyEvent.KEYCODE_SHIFT_LEFT)
+            if (report.modifierMask and HidKeyCodes.MOD_RIGHT_SHIFT != 0) add(KeyEvent.KEYCODE_SHIFT_RIGHT)
+            if (report.modifierMask and HidKeyCodes.MOD_LEFT_ALT != 0) add(KeyEvent.KEYCODE_ALT_LEFT)
+            if (report.modifierMask and HidKeyCodes.MOD_RIGHT_ALT != 0) add(KeyEvent.KEYCODE_ALT_RIGHT)
+            if (report.modifierMask and HidKeyCodes.MOD_LEFT_META != 0) add(KeyEvent.KEYCODE_META_LEFT)
+            if (report.modifierMask and HidKeyCodes.MOD_RIGHT_META != 0) add(KeyEvent.KEYCODE_META_RIGHT)
+            report.keyCodes.forEach { usage ->
+                val kc = HidKeyCodes.toAndroidKeyCode(usage)
+                if (kc != KeyEvent.KEYCODE_UNKNOWN) add(kc)
+            }
+        }
 
         synchronized(inputLock) {
             // Release keys no longer present in the HID report after holding for any duration

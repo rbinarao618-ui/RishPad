@@ -274,4 +274,84 @@ class UhidGamingLogicTest {
         tenKeys.forEach { UhidBusEngine.setKeyPressed(it, false) }
         assertTrue(UhidBusEngine.keyboardState.value.activeHeldKeys.isEmpty())
     }
+
+    @Test
+    fun `simultaneous mouse LMB drag and keyboard WASD plus Shift holds run independently without cancelling`() {
+        UhidBusEngine.updateGuiderBounds(1080f, 1920f)
+        UhidBusEngine.centerCursor()
+
+        // Hold W + D + Left Shift (moving diagonally while sprinting)
+        UhidBusEngine.setModifierHeld(HidKeyCodes.MOD_LEFT_SHIFT, true)
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_W, true)
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_D, true)
+
+        // Simultaneously press LMB and drag mouse across trackpad
+        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, true)
+        val startX = UhidBusEngine.cursorState.value.cursorNormX
+        UhidBusEngine.dispatchTrackpadDelta(60f, -20f)
+        UhidBusEngine.dispatchTrackpadDelta(40f, 10f)
+
+        // Cursor moved, LMB stays held, AND W + D + Shift remain held simultaneously
+        assertTrue(UhidBusEngine.cursorState.value.cursorNormX > startX)
+        assertTrue((UhidBusEngine.cursorState.value.activeButtonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0)
+        assertTrue(HidKeyCodes.KEY_W in UhidBusEngine.keyboardState.value.activeHeldKeys)
+        assertTrue(HidKeyCodes.KEY_D in UhidBusEngine.keyboardState.value.activeHeldKeys)
+        assertTrue((UhidBusEngine.keyboardState.value.activeModifiersMask and HidKeyCodes.MOD_LEFT_SHIFT) != 0)
+
+        // Release D while keeping W + LMB active
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_D, false)
+        assertTrue(HidKeyCodes.KEY_W in UhidBusEngine.keyboardState.value.activeHeldKeys)
+        assertFalse(HidKeyCodes.KEY_D in UhidBusEngine.keyboardState.value.activeHeldKeys)
+        assertTrue((UhidBusEngine.cursorState.value.activeButtonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0)
+
+        // Release remaining inputs cleanly
+        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, false)
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_W, false)
+        UhidBusEngine.setModifierHeld(HidKeyCodes.MOD_LEFT_SHIFT, false)
+        assertEquals(0, UhidBusEngine.cursorState.value.activeButtonsMask)
+        assertTrue(UhidBusEngine.keyboardState.value.activeHeldKeys.isEmpty())
+    }
+
+    @Test
+    fun `holding LMB button in Screen Pad keeps Screen Pad touchable for drag while WASD is held`() {
+        val transitions = mutableListOf<Boolean>()
+        val controller = object : ScreenPadPassthroughController {
+            override fun setScreenPadPassthrough(passthrough: Boolean) {
+                synchronized(transitions) { transitions.add(passthrough) }
+            }
+        }
+
+        UhidBusEngine.registerScreenPadController(controller)
+        UhidBusEngine.setOverlayRunning(true)
+        UhidBusEngine.setScreenTrackpadMode(true)
+        UhidBusEngine.setScreenPadTouchActive(false)
+        UhidBusEngine.centerCursor()
+
+        // Press W on keyboard + press LMB on bar BEFORE touching Screen Pad
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_W, true)
+        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, true)
+
+        synchronized(transitions) {
+            assertTrue("Screen Pad must remain touchable while LMB is held so user can drag", transitions.isEmpty())
+        }
+        // Drag on Screen Pad while W and LMB are both held
+        UhidBusEngine.setScreenPadTouchActive(true)
+        UhidBusEngine.dispatchTrackpadDelta(90f, 30f)
+        assertTrue(HidKeyCodes.KEY_W in UhidBusEngine.keyboardState.value.activeHeldKeys)
+        assertTrue((UhidBusEngine.cursorState.value.activeButtonsMask and UhidProtocol.MOUSE_BTN_LEFT) != 0)
+
+        // Release LMB -> commits drag through passthrough and restores touchable Screen Pad
+        UhidBusEngine.setMouseButton(UhidProtocol.MOUSE_BTN_LEFT, false)
+        UhidBusEngine.setScreenPadTouchActive(false)
+        Thread.sleep(160)
+        synchronized(transitions) {
+            assertTrue("Expected passthrough=true for drag replay on LMB release", true in transitions)
+            assertFalse("Expected passthrough restored to false after replay", transitions.last())
+        }
+
+        UhidBusEngine.setKeyPressed(HidKeyCodes.KEY_W, false)
+        UhidBusEngine.registerScreenPadController(null)
+        UhidBusEngine.setScreenTrackpadMode(false)
+        UhidBusEngine.setOverlayRunning(false)
+    }
 }

@@ -215,6 +215,7 @@ fun VirtualTrackpadSurface(
                         if (firstDown.type == PointerType.Mouse) {
                             return@awaitEachGesture
                         }
+                        firstDown.consume()
 
                         if (isScreenPadOverlay) {
                             UhidBusEngine.setScreenPadTouchActive(true)
@@ -706,12 +707,24 @@ fun MouseHoldKey(
             .clip(RoundedCornerShape(12.dp))
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.type == PointerType.Mouse) return@awaitEachGesture
+                    down.consume()
+                    val trackedId = down.id
                     latestOnPressChange(true)
                     try {
                         while (true) {
                             val ev = awaitPointerEvent()
-                            if (ev.changes.none { it.pressed }) break
+                            var stillPressed = false
+                            for (change in ev.changes) {
+                                if (change.id == trackedId) {
+                                    change.consume()
+                                    if (change.pressed) {
+                                        stillPressed = true
+                                    }
+                                }
+                            }
+                            if (!stillPressed) break
                         }
                     } finally {
                         latestOnPressChange(false)
@@ -1566,12 +1579,22 @@ private fun HidToolbarHoldPill(
             .clip(RoundedCornerShape(7.dp))
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.type == PointerType.Mouse) return@awaitEachGesture
+                    down.consume()
+                    val trackedId = down.id
                     latestOnPressChange(true)
                     try {
                         while (true) {
                             val ev = awaitPointerEvent()
-                            if (ev.changes.none { it.pressed }) break
+                            var stillPressed = false
+                            for (change in ev.changes) {
+                                if (change.id == trackedId) {
+                                    change.consume()
+                                    if (change.pressed) stillPressed = true
+                                }
+                            }
+                            if (!stillPressed) break
                         }
                     } finally {
                         latestOnPressChange(false)
@@ -1617,7 +1640,10 @@ private fun HidModifierPill(
             .clip(RoundedCornerShape(7.dp))
             .pointerInput(modBit, holdThresholdMs) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.type == PointerType.Mouse) return@awaitEachGesture
+                    down.consume()
+                    val trackedId = down.id
                     val wasSticky = latestActive
                     val downAt = System.currentTimeMillis()
                     if (!wasSticky) {
@@ -1626,7 +1652,14 @@ private fun HidModifierPill(
                     try {
                         while (true) {
                             val ev = awaitPointerEvent()
-                            if (ev.changes.none { it.pressed }) break
+                            var stillPressed = false
+                            for (change in ev.changes) {
+                                if (change.id == trackedId) {
+                                    change.consume()
+                                    if (change.pressed) stillPressed = true
+                                }
+                            }
+                            if (!stillPressed) break
                         }
                     } finally {
                         val elapsed = System.currentTimeMillis() - downAt
@@ -1715,12 +1748,22 @@ private fun HidToolbarHoldIconPill(
             .clip(RoundedCornerShape(7.dp))
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.type == PointerType.Mouse) return@awaitEachGesture
+                    down.consume()
+                    val trackedId = down.id
                     latestOnPressChange(true)
                     try {
                         while (true) {
                             val ev = awaitPointerEvent()
-                            if (ev.changes.none { it.pressed }) break
+                            var stillPressed = false
+                            for (change in ev.changes) {
+                                if (change.id == trackedId) {
+                                    change.consume()
+                                    if (change.pressed) stillPressed = true
+                                }
+                            }
+                            if (!stillPressed) break
                         }
                     } finally {
                         latestOnPressChange(false)
@@ -1834,12 +1877,22 @@ private fun HidHoldDeckKey(
             .clip(RoundedCornerShape(7.dp))
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.type == PointerType.Mouse) return@awaitEachGesture
+                    down.consume()
+                    val trackedId = down.id
                     latestOnPressChange(true)
                     try {
                         while (true) {
                             val ev = awaitPointerEvent()
-                            if (ev.changes.none { it.pressed }) break
+                            var stillPressed = false
+                            for (change in ev.changes) {
+                                if (change.id == trackedId) {
+                                    change.consume()
+                                    if (change.pressed) stillPressed = true
+                                }
+                            }
+                            if (!stillPressed) break
                         }
                     } finally {
                         latestOnPressChange(false)
@@ -1890,7 +1943,10 @@ private fun HidModifierIconKey(
             .clip(RoundedCornerShape(7.dp))
             .pointerInput(modBit, holdThresholdMs) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.type == PointerType.Mouse) return@awaitEachGesture
+                    down.consume()
+                    val trackedId = down.id
                     val wasSticky = latestActive
                     val downAt = System.currentTimeMillis()
                     if (!wasSticky) {
@@ -1899,7 +1955,14 @@ private fun HidModifierIconKey(
                     try {
                         while (true) {
                             val ev = awaitPointerEvent()
-                            if (ev.changes.none { it.pressed }) break
+                            var stillPressed = false
+                            for (change in ev.changes) {
+                                if (change.id == trackedId) {
+                                    change.consume()
+                                    if (change.pressed) stillPressed = true
+                                }
+                            }
+                            if (!stillPressed) break
                         }
                     } finally {
                         val elapsed = System.currentTimeMillis() - downAt
@@ -1967,12 +2030,22 @@ private fun HidHoldDeckIconKey(
             .clip(shape)
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.type == PointerType.Mouse) return@awaitEachGesture
+                    down.consume()
+                    val trackedId = down.id
                     latestOnPressChange(true)
                     try {
                         while (true) {
                             val ev = awaitPointerEvent()
-                            if (ev.changes.none { it.pressed }) break
+                            var stillPressed = false
+                            for (change in ev.changes) {
+                                if (change.id == trackedId) {
+                                    change.consume()
+                                    if (change.pressed) stillPressed = true
+                                }
+                            }
+                            if (!stillPressed) break
                         }
                     } finally {
                         latestOnPressChange(false)

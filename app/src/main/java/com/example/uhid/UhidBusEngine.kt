@@ -954,9 +954,10 @@ object UhidBusEngine {
             val xPx = currentSurfaceFlingerX(curr)
             val yPx = currentSurfaceFlingerY(curr)
 
-            // Case 1: Finger is currently sliding on full-screen Screen Pad (2-click swipe or long-press hold).
-            // Defer real system injection until release so Screen Pad doesn't hijack/cancel the user's swipe!
-            if (pressed && inOverlayScreenPad && screenPadTouchActive && buttonBit == UhidProtocol.MOUSE_BTN_LEFT) {
+            // Case 1: Holding LMB during full-screen Screen Pad (via 2-click swipe, long-press, or LMB bar button).
+            // Keep Screen Pad touchable while dragging (so user can drag aim/mouse AND hold WASD on keyboard),
+            // then commit the real LMB click or press+drag through passthrough on release.
+            if (pressed && inOverlayScreenPad && buttonBit == UhidProtocol.MOUSE_BTN_LEFT) {
                 if (!screenPadDeferredDragActive) {
                     screenPadDeferredDragActive = true
                     screenPadDragStartX = xPx
@@ -978,6 +979,7 @@ object UhidBusEngine {
                 val startY = screenPadDragStartY
                 val endX = xPx
                 val endY = yPx
+                val movedDrag = hypot(endX - startX, endY - startY) >= 6f
                 updateMainState(syncCursor = true, syncHud = true, forceHud = true, syncWorkspace = true) { state ->
                     state.copy(activeButtonsMask = nextMask)
                 }
@@ -990,39 +992,57 @@ object UhidBusEngine {
                         }
                         val daemonMode = UhidDaemonClient.connectedDaemonMode
                         if (daemonMode != null) {
-                            UhidDaemonClient.sendCursorSync(startX, startY)
-                            UhidDaemonClient.sendUhidFrame(
-                                UhidProtocol.buildInput2Event(UhidProtocol.buildMouseHidReport(UhidProtocol.MOUSE_BTN_LEFT, 0, 0))
-                            )
-                            val steps = 6
-                            val stepDx = (endX - startX) / steps
-                            val stepDy = (endY - startY) / steps
-                            repeat(steps) {
-                                delay(14)
+                            if (movedDrag) {
+                                UhidDaemonClient.sendCursorSync(startX, startY)
                                 UhidDaemonClient.sendUhidFrame(
-                                    UhidProtocol.buildInput2Event(
-                                        UhidProtocol.buildMouseHidReport(
-                                            UhidProtocol.MOUSE_BTN_LEFT,
-                                            stepDx.roundToInt().coerceIn(-127, 127),
-                                            stepDy.roundToInt().coerceIn(-127, 127)
+                                    UhidProtocol.buildInput2Event(UhidProtocol.buildMouseHidReport(UhidProtocol.MOUSE_BTN_LEFT, 0, 0))
+                                )
+                                val steps = 6
+                                val stepDx = (endX - startX) / steps
+                                val stepDy = (endY - startY) / steps
+                                repeat(steps) {
+                                    delay(14)
+                                    UhidDaemonClient.sendUhidFrame(
+                                        UhidProtocol.buildInput2Event(
+                                            UhidProtocol.buildMouseHidReport(
+                                                UhidProtocol.MOUSE_BTN_LEFT,
+                                                stepDx.roundToInt().coerceIn(-127, 127),
+                                                stepDy.roundToInt().coerceIn(-127, 127)
+                                            )
                                         )
                                     )
+                                }
+                                delay(18)
+                                UhidDaemonClient.sendUhidFrame(
+                                    UhidProtocol.buildInput2Event(UhidProtocol.buildMouseHidReport(0, 0, 0))
+                                )
+                            } else {
+                                UhidDaemonClient.sendCursorSync(endX, endY)
+                                UhidDaemonClient.sendUhidFrame(
+                                    UhidProtocol.buildInput2Event(UhidProtocol.buildMouseHidReport(UhidProtocol.MOUSE_BTN_LEFT, 0, 0))
+                                )
+                                delay(42)
+                                UhidDaemonClient.sendUhidFrame(
+                                    UhidProtocol.buildInput2Event(UhidProtocol.buildMouseHidReport(0, 0, 0))
                                 )
                             }
-                            delay(18)
-                            UhidDaemonClient.sendUhidFrame(
-                                UhidProtocol.buildInput2Event(UhidProtocol.buildMouseHidReport(0, 0, 0))
-                            )
                             UhidDaemonClient.sendCursorSync(endX, endY)
                             delay(40)
                         } else {
                             val a11y = RishPadAccessibilityService.current()
                             if (a11y != null) {
-                                val swipeDone = CompletableDeferred<Unit>()
-                                a11y.performSwipe(startX, startY, endX, endY, 175L) {
-                                    swipeDone.complete(Unit)
+                                val done = CompletableDeferred<Unit>()
+                                if (movedDrag) {
+                                    a11y.performSwipe(startX, startY, endX, endY, 175L) {
+                                        done.complete(Unit)
+                                    }
+                                    withTimeoutOrNull(350L) { done.await() }
+                                } else {
+                                    a11y.performTapAt(endX, endY) {
+                                        done.complete(Unit)
+                                    }
+                                    withTimeoutOrNull(240L) { done.await() }
                                 }
-                                withTimeoutOrNull(350L) { swipeDone.await() }
                                 delay(16)
                             }
                         }
@@ -1038,7 +1058,7 @@ object UhidBusEngine {
                 return
             }
 
-            // Case 2: Pressing LMB/MMB/RMB from the floating control bar during Screen Pad -> pass through immediately!
+            // Case 2: Pressing RMB/MMB from the floating control bar during Screen Pad -> pass through immediately!
             if (inOverlayScreenPad && !screenPadTouchActive) {
                 markSelfTapSuppression(130L)
                 if (pressed) {
