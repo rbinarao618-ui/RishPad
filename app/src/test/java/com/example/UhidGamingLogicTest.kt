@@ -204,6 +204,21 @@ class UhidGamingLogicTest {
     }
 
     @Test
+    fun `primary HID descriptor stays pure Mouse and Keyboard without Digitizers collection`() {
+        val rd = UhidProtocol.HID_REPORT_DESCRIPTOR.map { it.toInt() and 0xFF }
+        val mtRd = UhidProtocol.HID_MULTITOUCH_REPORT_DESCRIPTOR.map { it.toInt() and 0xFF }
+        assertTrue(rd.isNotEmpty())
+        assertTrue(mtRd.isNotEmpty())
+        // Primary descriptor must declare Usage Page Generic Desktop (0x05, 0x01) + Mouse (0x09, 0x02) & Keyboard (0x09, 0x06)
+        assertTrue(rd.windowed(2).any { it[0] == 0x05 && it[1] == 0x01 })
+        assertTrue(rd.windowed(2).any { it[0] == 0x09 && it[1] == 0x02 })
+        assertTrue(rd.windowed(2).any { it[0] == 0x09 && it[1] == 0x06 })
+        // Must NOT embed Digitizers (0x05, 0x0D) so Linux /dev/uhid never loses SOURCE_MOUSE OS cursor
+        assertFalse(rd.windowed(2).any { it[0] == 0x05 && it[1] == 0x0D })
+        assertTrue(mtRd.windowed(2).any { it[0] == 0x05 && it[1] == 0x0D })
+    }
+
+    @Test
     fun `10-finger HID multitouch report encodes and decodes all 10 simultaneous slots`() {
         val tenContacts = (0 until 10).map { slot ->
             com.example.uhid.TouchContact(

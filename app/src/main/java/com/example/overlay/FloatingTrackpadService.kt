@@ -543,7 +543,9 @@ class FloatingTrackpadService : Service() {
                     val wsState by UhidBusEngine.workspaceState.collectAsStateWithLifecycle()
                     val nativeOsCursorActive =
                         wsState.bridgeMode == DaemonBridgeMode.KERN_UHID &&
-                            wsState.preferNativeDefaultCursor
+                            wsState.preferNativeDefaultCursor &&
+                            wsState.kernelInputDeviceId > 0 &&
+                            !wsState.multiTouchModeEnabled
                     if (!nativeOsCursorActive) {
                         Box(modifier = Modifier.fillMaxSize()) {
                             GuiderCursorOverlay(

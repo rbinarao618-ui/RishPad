@@ -81,7 +81,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 UhidBusEngine.setBusType(settings.busType)
                 UhidBusEngine.setTrackpadLongPressEnabled(settings.trackpadLongPressEnabled)
                 UhidBusEngine.setTwoClickSwipeEnabled(settings.twoClickSwipeEnabled)
-                UhidBusEngine.setMultiTouchModeEnabled(settings.multiTouchModeEnabled)
             }
         }
     }

@@ -377,7 +377,9 @@ object UhidKernelDaemon {
             val ids = InputDevice.getDeviceIds()
             ids.firstOrNull { id ->
                 val dev = InputDevice.getDevice(id)
-                dev != null && dev.name.contains("RishPad", ignoreCase = true)
+                dev != null &&
+                    dev.name.contains("RishPad", ignoreCase = true) &&
+                    ((dev.sources and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE)
             } ?: -1
         }.getOrDefault(-1)
     }
@@ -446,6 +448,14 @@ object UhidKernelDaemon {
     private fun processUhidBytes(compactFrame: ByteArray) {
         val fd = uhidFd
         if (fd != null && mode == "KERN_UHID") {
+            // Handle 10-finger multitouch separately via InputManager injection so primary
+            // /dev/uhid stays a pure Mouse + Keyboard HID device with native OS cursor.
+            UhidProtocol.decodeMultitouchInput2Event(compactFrame)?.let { mt ->
+                synchronized(inputLock) {
+                    injectMultitouchReport(mt)
+                }
+                return
+            }
             // Avoid double-creating if we already created the kernel device on startup
             if (compactFrame.size >= 4) {
                 val evType = ByteBuffer.wrap(compactFrame, 0, 4)

@@ -75,7 +75,6 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.testTag
@@ -211,8 +210,7 @@ fun VirtualTrackpadSurface(
                 coroutineScope {
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
-                        // Ignore hardware/injected mouse pointer events so injected LMB clicks never loop into self-taps
-                        if (firstDown.type == PointerType.Mouse) {
+                        if (isScreenPadOverlay && UhidBusEngine.isSelfTapSuppressed()) {
                             return@awaitEachGesture
                         }
                         firstDown.consume()
@@ -298,7 +296,7 @@ fun VirtualTrackpadSurface(
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val pressed = event.changes
-                                    .filter { it.pressed && it.type != PointerType.Mouse }
+                                    .filter { it.pressed }
                                     .take(UhidProtocol.MAX_MULTITOUCH_FINGERS)
                                 if (pressed.isEmpty()) break
 
@@ -708,7 +706,6 @@ fun MouseHoldKey(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.type == PointerType.Mouse) return@awaitEachGesture
                     down.consume()
                     val trackedId = down.id
                     latestOnPressChange(true)
@@ -1580,7 +1577,6 @@ private fun HidToolbarHoldPill(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.type == PointerType.Mouse) return@awaitEachGesture
                     down.consume()
                     val trackedId = down.id
                     latestOnPressChange(true)
@@ -1641,7 +1637,6 @@ private fun HidModifierPill(
             .pointerInput(modBit, holdThresholdMs) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.type == PointerType.Mouse) return@awaitEachGesture
                     down.consume()
                     val trackedId = down.id
                     val wasSticky = latestActive
@@ -1749,7 +1744,6 @@ private fun HidToolbarHoldIconPill(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.type == PointerType.Mouse) return@awaitEachGesture
                     down.consume()
                     val trackedId = down.id
                     latestOnPressChange(true)
@@ -1878,7 +1872,6 @@ private fun HidHoldDeckKey(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.type == PointerType.Mouse) return@awaitEachGesture
                     down.consume()
                     val trackedId = down.id
                     latestOnPressChange(true)
@@ -1944,7 +1937,6 @@ private fun HidModifierIconKey(
             .pointerInput(modBit, holdThresholdMs) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.type == PointerType.Mouse) return@awaitEachGesture
                     down.consume()
                     val trackedId = down.id
                     val wasSticky = latestActive
@@ -2031,7 +2023,6 @@ private fun HidHoldDeckIconKey(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.type == PointerType.Mouse) return@awaitEachGesture
                     down.consume()
                     val trackedId = down.id
                     latestOnPressChange(true)
@@ -2098,8 +2089,18 @@ fun GuiderCursorOverlay(
     val maxW = (stageWidthPx - 1f).coerceAtLeast(1f)
     val maxH = (stageHeightPx - 1f).coerceAtLeast(1f)
 
-    if (cursor.touchContacts.isNotEmpty() && cursor.multiTouchModeEnabled) {
-        Box(modifier = modifier.fillMaxSize()) {
+    Box(modifier = modifier.fillMaxSize()) {
+        VirtualMouseCursor(
+            xPxProvider = { (cursor.cursorNormX * maxW) - originOffsetX - arrowTipOffsetPx },
+            yPxProvider = { (cursor.cursorNormY * maxH) - originOffsetY - arrowTipOffsetPx },
+            activeButtonsMask = cursor.activeButtonsMask,
+            clickPulseId = cursor.lastClickPulseId,
+            clickLabel = cursor.lastClickLabel,
+            showCoordPill = showCoordPill,
+            nativeDefaultStyle = nativeDefaultStyle
+        )
+
+        if (cursor.touchContacts.isNotEmpty()) {
             cursor.touchContacts.take(UhidProtocol.MAX_MULTITOUCH_FINGERS).forEach { contact ->
                 val color = FingerPalette[contact.slotId % FingerPalette.size]
                 Box(
@@ -2123,17 +2124,6 @@ fun GuiderCursorOverlay(
                 }
             }
         }
-    } else {
-        VirtualMouseCursor(
-            xPxProvider = { (cursor.cursorNormX * maxW) - originOffsetX - arrowTipOffsetPx },
-            yPxProvider = { (cursor.cursorNormY * maxH) - originOffsetY - arrowTipOffsetPx },
-            activeButtonsMask = cursor.activeButtonsMask,
-            clickPulseId = cursor.lastClickPulseId,
-            clickLabel = cursor.lastClickLabel,
-            showCoordPill = showCoordPill,
-            nativeDefaultStyle = nativeDefaultStyle,
-            modifier = modifier
-        )
     }
 }
 

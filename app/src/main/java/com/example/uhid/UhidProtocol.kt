@@ -138,10 +138,8 @@ object UhidProtocol {
         return list
     }
 
-    // Combined HID Report Descriptor:
-    // Report ID 1: 5-button Relative Mouse + Vertical Wheel + Horizontal AC Pan
-    // Report ID 2: Standard 8-byte HID Keyboard (Modifiers + Reserved + 6-key rollover)
-    // Report ID 3/4: 10-Finger Parallel Multi-Touch Digitizer Touch Screen (up to 10 contacts)
+    // Clean Primary HID Report Descriptor (Mouse ID 1 + Keyboard ID 2) so Linux hid-generic
+    // & Android EventHub always register a true SOURCE_MOUSE + SOURCE_KEYBOARD device with OS cursor.
     val HID_REPORT_DESCRIPTOR: ByteArray = intArrayOf(
         // Mouse Collection (Report ID 1)
         0x05, 0x01,       // Usage Page (Generic Desktop)
@@ -205,7 +203,11 @@ object UhidProtocol {
         0x29, 0x65,       //   Usage Maximum (101)
         0x81, 0x00,       //   Input (Data, Array)
         0xC0              // End Collection
-    ).plus(buildTouchCollectionInts()).map { it.toByte() }.toByteArray()
+    ).map { it.toByte() }.toByteArray()
+
+    // Standalone 10-Finger Parallel Multi-Touch Digitizer Descriptor (Report ID 3 & Feature ID 4)
+    val HID_MULTITOUCH_REPORT_DESCRIPTOR: ByteArray =
+        buildTouchCollectionInts().map { it.toByte() }.toByteArray()
 
     /**
      * Builds struct uhid_create2_req inside struct uhid_event:
